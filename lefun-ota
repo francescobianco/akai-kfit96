@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Chiede al server TJD il firmware del K-FIT96, come fa l'app Lefun Health, e lo scarica.
+
+Uso:
+  ./lefun-ota                 login con email e password (chieste a terminale)
+  ./lefun-ota --code          login con codice di verifica inviato per email
+  ./lefun-ota --version 0.0   chiede l'OTA fingendo una versione più vecchia
+
+Variabili: DEVID (default 16000), VERSION (default 8.2), SERVER (overseas|cn).
+Il token resta in tmp/lefun-token (non versionato) e viene riusato finché vale.
+"""
+import getpass
+import json
+import os
+import sys
+import urllib.request
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+TOKEN_FILE = os.path.join(HERE, "tmp", "lefun-token")
+OUT = os.path.join(HERE, "files", "firmware")
+BASE = {"overseas": "https://app-overseas.sz-tjd.com/overseas/",
+        "cn": "https://app.ss-tjd.com/"}[os.environ.get("SERVER", "overseas")]
+HEADERS = {
+    "Content-Type": "application/json",
+    "App-Version": "2.9.7",
+    "Language": "en",
+    "App-Type": "lefun_health",
+    "Platform-Source": "android",
+    "Server-Version": "2.8.0",
+    "Phone-Vendor": "Google",
+    "Place": "-1",
+    "Time-Zone": "Europe/Rome",
+}
+
+
+def post(path, body, token=None):
+    h = dict(HEADERS)
+    if token:
+        h["Authorization"] = token
+    req = urllib.request.Request(BASE + path, json.dumps(body).encode(), h, method="POST")
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return json.load(r)
+
+
+def check(res, what):
+    if res.get("code") not in (0, 200):
+        sys.exit(f"{what}: codice {res.get('code')} {res.get('msg')!r}")
+    return res.get("data")
+
+
+def login(use_code):
+    email = input("email account Lefun: ").strip()
+    if use_code:
+        check(post("api/app/cuser/authcenter/verification/code/get",
+                   {"appType": "Android", "email": email, "verificationType": "2"}), "invio codice")
+        code = input("codice ricevuto per email: ").strip()
+        data = check(post("api/app/cuser/authcenter/user/login/verification",
+                          {"loginTripartiteType": "02", "loginType": "2",
+                           "userAccount": email, "verificationCode": code}), "login")
+    else:
+        pwd = getpass.getpass("password: ")
+        data = check(post("api/app/cuser/authcenter/user/login/password",
+                          {"loginTripartiteType": "00", "loginType": "0",
+                           "userAccount": email, "passWord": pwd}), "login")
+    token = data["tokenVo"]["token"]
+    os.makedirs(os.path.dirname(TOKEN_FILE), exist_ok=True)
+    with open(TOKEN_FILE, "w") as f:
+        f.write(token)
+    os.chmod(TOKEN_FILE, 0o600)
+    return token
+
+
+def download(url, name):
+    os.makedirs(OUT, exist_ok=True)
+    dest = os.path.join(OUT, name or os.path.basename(url))
+    print(f"scarico {url}\n     -> {dest}")
+    urllib.request.urlretrieve(url, dest)
+    print(f"     {os.path.getsize(dest)} byte")
+
+
+def main():
+    args = sys.argv[1:]
+    use_code = "--code" in args
+    version = os.environ.get("VERSION", "8.2")
+    if "--version" in args:
+        version = args[args.index("--version") + 1]
+    devid = int(os.environ.get("DEVID", "16000"))
+
+    token = open(TOKEN_FILE).read().strip() if os.path.exists(TOKEN_FILE) else None
+    body = {"devId": devid, "softwareVersion": version}
+    res = post("api/app/device/manage/getOtaInfo", body, token) if token else {"code": 11015}
+    if res.get("code") == 11015:
+        token = login(use_code)
+        res = post("api/app/device/manage/getOtaInfo", body, token)
+    data = check(res, "getOtaInfo")
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+    if not data:
+        print("nessun firmware per questo devId/versione")
+        return
+    os.makedirs(OUT, exist_ok=True)
+    with open(os.path.join(OUT, f"otainfo-{devid}-{data.get('softwareVersion')}.json"), "w") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    if data.get("upPath"):
+        download(data["upPath"], data.get("upFileName"))
+    if data.get("uiPath"):
+        download(data["uiPath"], data.get("uiFileName"))
+
+
+if __name__ == "__main__":
+    main()

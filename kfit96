@@ -1,0 +1,692 @@
+#!/usr/bin/env python3
+"""Controllo del braccialetto Akai K-FIT96 (protocollo Lefun / TJD) via BlueZ D-Bus.
+
+Uso: ./kfit96 <comando> [argomenti]   (./kfit96 help per l'elenco)
+"""
+import os
+import sys
+import time
+
+import dbus
+import dbus.mainloop.glib
+from gi.repository import GLib
+
+MAC = os.environ.get("MAC", "EC:79:A5:31:53:0D")
+TIMEOUT = float(os.environ.get("TIMEOUT", "3"))
+DEBUG = os.environ.get("DEBUG") == "1"
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+UUID_WRITE = "00002d01-0000-1000-8000-00805f9b34fb"
+UUID_NOTIFY = "00002d00-0000-1000-8000-00805f9b34fb"
+UUID_BATTERY = "00002a19-0000-1000-8000-00805f9b34fb"
+DIS = {
+    "00002a24-0000-1000-8000-00805f9b34fb": "modello",
+    "00002a25-0000-1000-8000-00805f9b34fb": "seriale",
+    "00002a26-0000-1000-8000-00805f9b34fb": "firmware",
+    "00002a27-0000-1000-8000-00805f9b34fb": "hardware",
+    "00002a28-0000-1000-8000-00805f9b34fb": "software",
+    "00002a29-0000-1000-8000-00805f9b34fb": "produttore",
+}
+
+GET, SET = 0, 1
+CMD = dict(
+    FIRMWARE=0x00, BOND=0x01, SETTINGS=0x02, BATTERY=0x03, TIME=0x04, ALARM=0x05,
+    PROFILE=0x06, PAGES=0x07, FEATURES=0x08, FIND=0x09, FIND_PHONE=0x0A,
+    SEDENTARY=0x0B, HYDRATION=0x0C, CAMERA=0x0D, CAMERA_SHOT=0x0E, PPG_START=0x0F,
+    PPG_RESULT=0x10, PPG_DATA=0x11, STEPS=0x12, ACTIVITY=0x13, SLEEP_TIME=0x14,
+    SLEEP=0x15, NOTIFY=0x17, LANGUAGE=0x21, CMD22=0x22, GOAL=0x25, MUSIC=0x27,
+    UNIQUE_ID=0x57,
+)
+CMD_NAME = {v: k for k, v in CMD.items()}
+
+FEATURES = {"lift": 0, "sedentary": 1, "hydration": 2, "camera": 3, "bit4": 4, "antilost": 5}
+DAYS = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"]  # bit 0 = domenica
+PPG = {"hr": 0, "bp": 1, "spo2": 2}
+NOTIFY_TYPES = {  # (tipo, tipo esteso)
+    "call": (0, 0), "sms": (1, 0), "qq": (2, 0), "wechat": (3, 0),
+    "facebook": (4, 1), "twitter": (4, 2), "linkedin": (4, 3), "whatsapp": (4, 4),
+    "line": (4, 5), "kakaotalk": (4, 6),
+}
+SLEEP_TYPES = {1: "sveglio", 2: "leggero", 3: "profondo"}
+
+
+def die(msg):
+    print(f"errore: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def crc8(data):
+    """CRC-8/MAXIM (Dallas, polinomio riflesso 0x8C)."""
+    c = 0
+    for b in data:
+        for _ in range(8):
+            mix = (c ^ b) & 1
+            c >>= 1
+            if mix:
+                c ^= 0x8C
+            b >>= 1
+    return c
+
+
+def frame(cmd, payload=()):
+    f = [0xAB, len(payload) + 4, cmd, *payload]
+    return bytes(f + [crc8(f)])
+
+
+def be(b):
+    return int.from_bytes(bytes(b), "big")
+
+
+class Band:
+    def __init__(self):
+        dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+        self.bus = dbus.SystemBus()
+        self.ctx = GLib.MainContext.default()
+        self.rx = []
+        self.listeners = []
+        self.dev_path = self._find_device()
+        self._connect()
+        self.chars = self._chars()
+        if UUID_WRITE not in self.chars or UUID_NOTIFY not in self.chars:
+            die("servizio Lefun 18D0 non trovato sul dispositivo")
+        self.w = self._char(UUID_WRITE)
+        n = self._char(UUID_NOTIFY)
+        self.bus.add_signal_receiver(
+            self._on_change, "PropertiesChanged", "org.freedesktop.DBus.Properties",
+            path=self.chars[UUID_NOTIFY])
+        n.StartNotify(dbus_interface="org.bluez.GattCharacteristic1")
+        self.pump(0.1)
+
+    # --- BlueZ ---------------------------------------------------------------
+    def _objects(self):
+        om = dbus.Interface(self.bus.get_object("org.bluez", "/"),
+                            "org.freedesktop.DBus.ObjectManager")
+        return om.GetManagedObjects()
+
+    def _find_device(self):
+        for path, ifs in self._objects().items():
+            d = ifs.get("org.bluez.Device1")
+            if d and str(d.get("Address", "")).upper() == MAC.upper():
+                return str(path)
+        die(f"dispositivo {MAC} sconosciuto a BlueZ: abbinarlo con bluetoothctl")
+
+    def _props(self):
+        return dbus.Interface(self.bus.get_object("org.bluez", self.dev_path),
+                              "org.freedesktop.DBus.Properties")
+
+    def _connect(self):
+        p = self._props()
+        if not p.Get("org.bluez.Device1", "Connected"):
+            print(f"connessione a {MAC}...", file=sys.stderr)
+            dev = dbus.Interface(self.bus.get_object("org.bluez", self.dev_path), "org.bluez.Device1")
+            for i in range(5):
+                try:
+                    dev.Connect(timeout=30)
+                    break
+                except dbus.DBusException as e:
+                    if i == 4:
+                        die(f"connessione fallita: {e.get_dbus_message()}")
+                    time.sleep(1)
+        end = time.time() + 20
+        while not p.Get("org.bluez.Device1", "ServicesResolved"):
+            if time.time() > end:
+                die("servizi GATT non risolti")
+            self.pump(0.2)
+
+    def _chars(self):
+        out = {}
+        for path, ifs in self._objects().items():
+            c = ifs.get("org.bluez.GattCharacteristic1")
+            if c and str(path).startswith(self.dev_path + "/"):
+                out[str(c["UUID"])] = str(path)
+        return out
+
+    def _char(self, uuid):
+        return self.bus.get_object("org.bluez", self.chars[uuid])
+
+    def read_char(self, uuid):
+        v = self._char(uuid).ReadValue({}, dbus_interface="org.bluez.GattCharacteristic1")
+        return bytes(v)
+
+    def pump(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            while self.ctx.iteration(False):
+                pass
+            time.sleep(0.01)
+
+    # --- protocollo ----------------------------------------------------------
+    def _on_change(self, iface, changed, inv):
+        if "Value" not in changed:
+            return
+        data = bytes(changed["Value"])
+        if DEBUG:
+            print("RX", data.hex(" "), file=sys.stderr)
+        if len(data) < 4 or data[0] != 0x5A or data[1] > len(data):
+            print(f"frame non valido: {data.hex(' ')}", file=sys.stderr)
+            return
+        n = data[1]
+        if crc8(data[:n - 1]) != data[n - 1]:
+            print(f"CRC errato: {data.hex(' ')}", file=sys.stderr)
+            return
+        msg = (data[2], data[3:n - 1])
+        self.rx.append(msg)
+        for cb in self.listeners:
+            cb(*msg)
+
+    def write(self, cmd, payload=()):
+        f = frame(cmd, payload)
+        if DEBUG:
+            print("TX", f.hex(" "), file=sys.stderr)
+        self.w.WriteValue(dbus.Array(f, "y"), {"type": "command"},
+                          dbus_interface="org.bluez.GattCharacteristic1")
+
+    def request(self, cmd, payload=(), done=lambda r: len(r) >= 1, timeout=TIMEOUT):
+        """Invia un comando e raccoglie le risposte con lo stesso id finché done() è vero.
+        Il timeout riparte a ogni risposta ricevuta."""
+        self.rx.clear()
+        self.write(cmd, payload)
+        got = []
+        last = time.time()
+        while time.time() - last < timeout:
+            self.pump(0.02)
+            while self.rx:
+                c, p = self.rx.pop(0)
+                if c == cmd:
+                    got.append(p)
+                    last = time.time()
+            if got and done(got):
+                return got
+        if not got:
+            die(f"nessuna risposta al comando {CMD_NAME.get(cmd, hex(cmd))}")
+        return got
+
+    def one(self, cmd, payload=()):
+        return self.request(cmd, payload)[0]
+
+    def set_ok(self, cmd, payload, what):
+        r = self.one(cmd, [SET, *payload])
+        if len(r) < 2 or r[0] != SET or r[-1] != 1:
+            die(f"{what}: il braccialetto ha rifiutato ({bytes(r).hex(' ')})")
+
+
+# --- comandi -----------------------------------------------------------------
+def fmt_date(y, m, d):
+    return f"{2000 + y:04d}-{m:02d}-{d:02d}"
+
+
+def get_features(b):
+    r = b.one(CMD["FEATURES"], [GET])
+    return be(r[1:3])
+
+
+def set_feature(b, name, on):
+    f = get_features(b)
+    bit = 1 << FEATURES[name]
+    f = f | bit if on else f & ~bit
+    b.set_ok(CMD["FEATURES"], list(f.to_bytes(2, "big")), name)
+
+
+def onoff(s):
+    if s in ("on", "1", "si", "sì", "yes"):
+        return True
+    if s in ("off", "0", "no"):
+        return False
+    die(f"atteso on|off, non {s!r}")
+
+
+def cmd_info(b, args):
+    r = b.one(CMD["FIRMWARE"])
+    print(f"nome BLE      {b._props().Get('org.bluez.Device1', 'Name')}")
+    print(f"MAC           {MAC}")
+    print(f"tipo          {bytes(r[4:8]).decode('ascii', 'replace')!r}")
+    print(f"vendor        {bytes(r[12:16]).decode('ascii', 'replace')!r}")
+    print(f"hardware      {r[8]}.{r[9]}")
+    print(f"software      {r[10]}.{r[11]}")
+    print(f"support code  {r[1]:02x}{r[0]:02x}  dev type {r[2]:02x}{r[3]:02x}")
+    u = b.one(CMD["UNIQUE_ID"], [0])
+    print(f"devId         {be(u[:2])}   (id del modello per il server OTA)")
+    for uuid, name in DIS.items():
+        if uuid in b.chars:
+            print(f"{name:<13} {b.read_char(uuid).decode('ascii', 'replace')}")
+    print()
+    cmd_battery(b, [])
+    cmd_time(b, [])
+    cmd_profile(b, [])
+    cmd_goal(b, [])
+    cmd_settings(b, [])
+
+
+def cmd_battery(b, args):
+    print(f"batteria      {b.one(CMD['BATTERY'])[0]}%")
+
+
+def cmd_time(b, args):
+    r = b.one(CMD["TIME"], [GET])
+    band = f"{fmt_date(*r[1:4])} {r[4]:02d}:{r[5]:02d}:{r[6]:02d}"
+    print(f"ora band      {band}   (pc {time.strftime('%Y-%m-%d %H:%M:%S')})")
+
+
+def cmd_settime(b, args):
+    t = time.localtime()
+    b.set_ok(CMD["TIME"], [t.tm_year - 2000, t.tm_mon, t.tm_mday,
+                           t.tm_hour, t.tm_min, t.tm_sec], "ora")
+    cmd_time(b, [])
+
+
+def read_alarms(b):
+    rs = b.request(CMD["ALARM"], [GET], done=lambda r: len(r) >= 5)
+    out = {}
+    for r in rs:
+        if r[0] == GET and len(r) >= 8:
+            out[r[1]] = dict(enabled=r[2] == 1, snoozes=r[3], snooze_min=r[4],
+                             days=r[5], hour=r[6], minute=r[7])
+    return out
+
+
+def days_str(mask):
+    if mask == 0:
+        return "una volta"
+    if mask == 0x7F:
+        return "tutti i giorni"
+    return " ".join(d for i, d in enumerate(DAYS) if mask & (1 << i))
+
+
+def show_alarms(b):
+    for i, a in sorted(read_alarms(b).items()):
+        state = "on " if a["enabled"] else "off"
+        print(f"sveglia {i}  {state} {a['hour']:02d}:{a['minute']:02d}  {days_str(a['days'])}")
+
+
+def set_alarm(b, idx, enabled, hour, minute, days):
+    b.set_ok(CMD["ALARM"], [idx, 1 if enabled else 0, 0, 0, days, hour, minute],
+             f"sveglia {idx}")
+
+
+def parse_days(s):
+    s = s.upper()
+    if s in ("ALL", "TUTTI", "DAILY"):
+        return 0x7F
+    if s in ("ONCE", "UNA"):
+        return 0
+    m = 0
+    for part in s.split(","):
+        if "-" in part:
+            a, z = (DAYS.index(x) for x in part.split("-"))
+            for i in range(a, z + 1) if a <= z else list(range(a, 7)) + list(range(0, z + 1)):
+                m |= 1 << i
+        elif part in DAYS:
+            m |= 1 << DAYS.index(part)
+        else:
+            die(f"giorno non valido: {part} (usa {','.join(DAYS)}, intervalli MON-FRI, all, once)")
+    return m
+
+
+def parse_hhmm(s):
+    try:
+        h, m = (int(x) for x in s.split(":"))
+        assert 0 <= h < 24 and 0 <= m < 60
+        return h, m
+    except (ValueError, AssertionError):
+        die(f"orario non valido: {s} (HH:MM)")
+
+
+def cmd_alarms(b, args):
+    if not args:
+        return show_alarms(b)
+    if args[0] == "clear":
+        for i in range(5):
+            set_alarm(b, i, False, 0, 0, 0)
+        return show_alarms(b)
+    path = args[0] if args[0] != "load" else (args[1] if len(args) > 1 else os.path.join(HERE, "alarms.txt"))
+    times = {}  # (h, m) -> maschera giorni
+    order = []
+    with open(path) as f:
+        for line in f:
+            line = line.split("#", 1)[0].split()
+            if not line:
+                continue
+            day = line[0].upper()
+            if day not in DAYS:
+                die(f"{path}: giorno non valido {line[0]!r}")
+            for t in line[1:]:
+                hm = parse_hhmm(t)
+                if hm not in times:
+                    times[hm] = 0
+                    order.append(hm)
+                times[hm] |= 1 << DAYS.index(day)
+    if len(order) > 5:
+        die(f"{path}: {len(order)} orari diversi, il braccialetto ne tiene al massimo 5")
+    for i in range(5):
+        if i < len(order):
+            h, m = order[i]
+            set_alarm(b, i, True, h, m, times[order[i]])
+        else:
+            set_alarm(b, i, False, 0, 0, 0)
+    show_alarms(b)
+
+
+def cmd_alarm(b, args):
+    if not args:
+        die("uso: alarm N HH:MM [giorni] | alarm N off")
+    idx = int(args[0])
+    if not 0 <= idx < 5:
+        die("indice sveglia da 0 a 4")
+    if len(args) >= 2 and args[1] in ("off", "on"):
+        a = read_alarms(b).get(idx)
+        if not a:
+            die(f"sveglia {idx} non letta")
+        set_alarm(b, idx, args[1] == "on", a["hour"], a["minute"], a["days"])
+    elif len(args) >= 2:
+        h, m = parse_hhmm(args[1])
+        days = parse_days(args[2]) if len(args) > 2 else 0x7F
+        set_alarm(b, idx, True, h, m, days)
+    show_alarms(b)
+
+
+def cmd_profile(b, args):
+    r = b.one(CMD["PROFILE"], [GET])
+    cur = dict(gender="male" if r[1] == 1 else "female", height=r[2], weight=r[3], age=r[4])
+    if args:
+        for a in args:
+            k, _, v = a.partition("=")
+            if k not in cur:
+                die(f"opzione profilo sconosciuta: {k} (gender height weight age)")
+            cur[k] = v if k == "gender" else int(v)
+        if cur["gender"] not in ("male", "female"):
+            die("gender=male|female")
+        b.set_ok(CMD["PROFILE"], [1 if cur["gender"] == "male" else 0,
+                                  cur["height"], cur["weight"], cur["age"]], "profilo")
+    print(f"profilo       {cur['gender']}, {cur['height']} cm, {cur['weight']} kg, {cur['age']} anni")
+
+
+def cmd_goal(b, args):
+    if args:
+        n = int(args[0])
+        if not 0 <= n <= 65000:
+            die("obiettivo da 0 a 65000 passi")
+        b.set_ok(CMD["GOAL"], list(n.to_bytes(4, "big")), "obiettivo")
+    r = b.one(CMD["GOAL"], [GET])
+    print(f"obiettivo     {be(r[1:5])} passi")
+
+
+def cmd_settings(b, args):
+    r = b.one(CMD["SETTINGS"], [GET])
+    f = get_features(b)
+    sed = b.one(CMD["SEDENTARY"], [GET])[1]
+    hyd = b.one(CMD["HYDRATION"], [GET])[1]
+    pages = be(b.one(CMD["PAGES"], [GET])[1:3])
+
+    def st(name):
+        return "on " if f & (1 << FEATURES[name]) else "off"
+    print(f"formato ora   {'12h' if r[2] == 1 else '24h'}")
+    print(f"unità         {'mi' if r[3] == 1 else 'km'}")
+    print(f"alza e accendi {st('lift')}")
+    print(f"sedentarietà  {st('sedentary')} ogni {sed} min")
+    print(f"idratazione   {st('hydration')} ogni {hyd} min")
+    print(f"anti-smarrimento {st('antilost')}")
+    print(f"funzioni      0x{f:04x}   pagine UI 0x{pages:04x}   option1 {r[1]}")
+
+
+def cmd_format(b, args):
+    if not args or args[0] not in ("12", "24", "km", "mi"):
+        die("uso: format 12|24  oppure  format km|mi")
+    r = b.one(CMD["SETTINGS"], [GET])
+    opt1, ampm, unit = r[1], r[2], r[3]
+    for a in args:
+        if a in ("12", "24"):
+            ampm = 1 if a == "12" else 0
+        elif a in ("km", "mi"):
+            unit = 1 if a == "mi" else 0
+    b.set_ok(CMD["SETTINGS"], [opt1, ampm, unit], "formato")
+    print("ok")
+
+
+def cmd_feature(name):
+    def run(b, args):
+        if not args:
+            print(f"{name}: {'on' if get_features(b) & (1 << FEATURES[name]) else 'off'}")
+            return
+        set_feature(b, name, onoff(args[0]))
+        print(f"{name}: {args[0]}")
+    return run
+
+
+def cmd_reminder(name, cmd):
+    def run(b, args):
+        if args:
+            set_feature(b, name, onoff(args[0]))
+            if len(args) > 1:
+                n = int(args[1])
+                if not 1 <= n <= 255:
+                    die("intervallo da 1 a 255 minuti")
+                b.set_ok(cmd, [n], name)
+        on = get_features(b) & (1 << FEATURES[name])
+        print(f"{name}: {'on' if on else 'off'} ogni {b.one(cmd, [GET])[1]} min")
+    return run
+
+
+def cmd_lang(b, args):
+    if not args:
+        die("uso: lang N  (codice numerico; in Gadgetbridge 0 = cinese, 1 = inglese)")
+    r = b.one(CMD["LANGUAGE"], [int(args[0])])
+    print("ok" if r and r[0] == 1 else f"rifiutato ({bytes(r).hex(' ')})")
+
+
+def cmd_find(b, args):
+    r = b.one(CMD["FIND"])
+    print("vibra" if r and r[0] == 1 else f"risposta {bytes(r).hex(' ')}")
+
+
+def send_notification(b, kind, text):
+    t, ext = NOTIFY_TYPES[kind]
+    data = text.encode("utf-8")[:254]
+    size = 12 if ext else 13
+    pieces = [data[i:i + size] for i in range(0, len(data), size)] or [b""]
+    for i, p in enumerate(pieces, 1):
+        payload = [1 << t, len(pieces), i] + ([ext] if ext else []) + list(p)
+        b.write(CMD["NOTIFY"], payload)
+        b.pump(0.05)
+
+
+def cmd_notify(b, args):
+    kind = "sms"
+    if len(args) >= 2 and args[0] == "-t":
+        kind = args[1]
+        args = args[2:]
+        if kind not in NOTIFY_TYPES:
+            die(f"tipo sconosciuto: {kind} ({' '.join(NOTIFY_TYPES)})")
+    if not args:
+        die("uso: notify [-t tipo] testo")
+    send_notification(b, kind, " ".join(args))
+    b.pump(0.5)
+    print("inviata")
+
+
+def cmd_call(b, args):
+    if not args:
+        die("uso: call nome-o-numero")
+    send_notification(b, "call", " ".join(args))
+    b.pump(0.5)
+    print("inviata")
+
+
+def cmd_camera(b, args):
+    on = onoff(args[0]) if args else True
+    r = b.one(CMD["CAMERA"], [1 if on else 0])
+    print("ok" if r and r[0] == 1 else f"risposta {bytes(r).hex(' ')}")
+
+
+def days_arg(args, default=0):
+    d = int(args[0]) if args else default
+    if not 0 <= d <= 6:
+        die("giorni fa: da 0 (oggi) a 6")
+    return d
+
+
+def cmd_steps(b, args):
+    days = range(7) if args and args[0] == "all" else [days_arg(args)]
+    for d in days:
+        r = b.one(CMD["STEPS"], [d])
+        print(f"{fmt_date(*r[1:4])}  passi {be(r[4:8]):>6}  distanza {be(r[8:12]):>6} m  "
+              f"calorie {be(r[12:16]):>5}")
+
+
+def cmd_activity(b, args):
+    d = days_arg(args)
+    rs = b.request(CMD["ACTIVITY"], [d], done=lambda r: r[-1][2] >= r[-1][1], timeout=TIMEOUT)
+    if rs[0][1] == 0:
+        print("nessun dato")
+        return
+    for r in rs:
+        print(f"{fmt_date(*r[3:6])} {r[6]:02d}:{r[7]:02d}  passi {be(r[8:10]):>5}  "
+              f"distanza {be(r[10:12]):>5} m  calorie {be(r[12:14]):>4}")
+
+
+def cmd_sleep(b, args):
+    d = days_arg(args)
+    r = b.one(CMD["SLEEP_TIME"], [d])
+    m = be(r[4:6])
+    print(f"{fmt_date(*r[1:4])}  sonno totale {m // 60}h{m % 60:02d}")
+    rs = b.request(CMD["SLEEP"], [d], done=lambda r: be(r[-1][3:5]) >= be(r[-1][1:3]))
+    if be(rs[0][1:3]) == 0:
+        return
+    for r in rs:
+        print(f"  {fmt_date(*r[5:8])} {r[8]:02d}:{r[9]:02d}  {SLEEP_TYPES.get(r[10], r[10])}")
+
+
+def ppg_value(t, data):
+    if t == PPG["bp"]:
+        return f"{data[0]}/{data[1]} mmHg"
+    return f"{data[0]} {'bpm' if t == PPG['hr'] else '%'}"
+
+
+def cmd_measure(b, args):
+    kind = args[0] if args else "hr"
+    if kind not in PPG:
+        die("uso: measure hr|spo2|bp")
+    t = PPG[kind]
+    r = b.one(CMD["PPG_START"], [1 << t])
+    if len(r) < 2 or r[1] != 1:
+        die(f"misura non avviata ({bytes(r).hex(' ')}): il firmware potrebbe non supportarla")
+    print("misura in corso, tenere il braccialetto al polso...", file=sys.stderr)
+    # il risultato arriva da solo, dopo qualche decina di secondi
+    end = time.time() + 60
+    while time.time() < end:
+        b.pump(0.1)
+        while b.rx:
+            c, p = b.rx.pop(0)
+            if c == CMD["PPG_RESULT"] and p:
+                print(ppg_value(t, p[1:]))
+                return
+    die("nessun risultato entro 60 s")
+
+
+def cmd_history(b, args):
+    kind = args[0] if args else "hr"
+    if kind not in PPG:
+        die("uso: history hr|spo2|bp")
+    t = PPG[kind]
+    n = 2 if t == PPG["bp"] else 1
+
+    def total(p):
+        tot, cur = p[1], p[2]
+        if len(p) == 9 + n + 2:
+            tot |= p[9 + n] << 8
+            cur |= p[10 + n] << 8
+        return tot, cur
+    rs = b.request(CMD["PPG_DATA"], [1 << t], done=lambda r: total(r[-1])[1] >= total(r[-1])[0])
+    if total(rs[0])[0] == 0:
+        print("nessun dato")
+        return
+    for p in rs:
+        print(f"{fmt_date(*p[3:6])} {p[6]:02d}:{p[7]:02d}:{p[8]:02d}  {ppg_value(t, p[9:9 + n])}")
+
+
+def cmd_live(b, args):
+    secs = float(args[0]) if args else 60
+    print(f"in ascolto{' per %g s' % secs if secs else ''} (Ctrl+C per uscire)", file=sys.stderr)
+
+    def show(c, p):
+        name = CMD_NAME.get(c, f"0x{c:02x}")
+        extra = ""
+        if c == CMD["PPG_RESULT"] and p:
+            inv = {v: k for k, v in PPG.items()}
+            k = (p[0] & -p[0]).bit_length() - 1
+            extra = f"  {inv.get(k, '?')} {ppg_value(k, p[1:])}"
+        elif c == CMD["CAMERA_SHOT"]:
+            extra = "  scatto!"
+        elif c == CMD["FIND_PHONE"]:
+            extra = "  cerca telefono"
+        elif c == CMD["MUSIC"] and p:
+            extra = "  musica " + {1: "play/pausa", 2: "avanti", 3: "indietro"}.get(p[0], str(p[0]))
+        print(f"{time.strftime('%H:%M:%S')}  {name:<11} {bytes(p).hex(' ')}{extra}", flush=True)
+    b.listeners.append(show)
+    try:
+        b.pump(secs if secs else 10 ** 9)
+    except KeyboardInterrupt:
+        pass
+
+
+def cmd_raw(b, args):
+    if not args:
+        die("uso: raw HEX  (primo byte = comando, poi i parametri; intestazione e CRC aggiunti)")
+    data = bytes.fromhex("".join(args))
+    b.rx.clear()
+    b.write(data[0], list(data[1:]))
+    b.pump(TIMEOUT)
+    for c, p in b.rx:
+        print(f"{CMD_NAME.get(c, f'0x{c:02x}'):<11} {bytes(p).hex(' ')}")
+
+
+COMMANDS = {
+    "info": (cmd_info, "tutto: firmware, batteria, ora, profilo, impostazioni"),
+    "battery": (cmd_battery, "livello batteria"),
+    "time": (cmd_time, "legge l'ora del braccialetto"),
+    "settime": (cmd_settime, "imposta l'orologio all'ora locale del pc"),
+    "alarms": (cmd_alarms, "[load [file] | file | clear]  mostra o programma le sveglie (alarms.txt)"),
+    "alarm": (cmd_alarm, "N HH:MM [giorni] | N on|off  una sveglia (0-4); giorni: MON-FRI, SAT,SUN, all, once"),
+    "profile": (cmd_profile, "[gender=male|female height=cm weight=kg age=anni]"),
+    "goal": (cmd_goal, "[passi]  obiettivo giornaliero"),
+    "settings": (cmd_settings, "impostazioni del braccialetto"),
+    "format": (cmd_format, "12|24 km|mi  formato ora e unità"),
+    "lift": (cmd_feature("lift"), "[on|off]  alza il polso per accendere"),
+    "antilost": (cmd_feature("antilost"), "[on|off]  avviso di disconnessione"),
+    "sedentary": (cmd_reminder("sedentary", CMD["SEDENTARY"]), "[on|off [minuti]]  promemoria sedentarietà"),
+    "hydration": (cmd_reminder("hydration", CMD["HYDRATION"]), "[on|off [minuti]]  promemoria per bere"),
+    "lang": (cmd_lang, "N  lingua (codice numerico)"),
+    "find": (cmd_find, "fa vibrare il braccialetto"),
+    "notify": (cmd_notify, "[-t tipo] testo  notifica (sms, whatsapp, wechat, facebook, ...)"),
+    "call": (cmd_call, "nome  chiamata in arrivo"),
+    "camera": (cmd_camera, "[on|off]  modalità scatto remoto"),
+    "steps": (cmd_steps, "[giorni-fa|all]  passi, distanza, calorie (0 = oggi, fino a 6)"),
+    "activity": (cmd_activity, "[giorni-fa]  dettaglio attività del giorno"),
+    "sleep": (cmd_sleep, "[giorni-fa]  sonno"),
+    "measure": (cmd_measure, "hr|spo2|bp  misura ora battito, ossigeno o pressione"),
+    "history": (cmd_history, "hr|spo2|bp  storico delle misure"),
+    "live": (cmd_live, "[secondi]  eventi dal braccialetto (0 = fino a Ctrl+C)"),
+    "raw": (cmd_raw, "HEX  comando grezzo, es. raw 0400 = leggi ora"),
+}
+
+
+def usage():
+    print(__doc__.strip().splitlines()[0])
+    print(f"\nuso: {os.path.basename(sys.argv[0])} <comando> [argomenti]\n")
+    for k, (_, h) in COMMANDS.items():
+        print(f"  {k:<10} {h}")
+    print("\nvariabili: MAC (default EC:79:A5:31:53:0D), TIMEOUT (s, default 3), DEBUG=1")
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("help", "-h", "--help"):
+        usage()
+        return
+    name = sys.argv[1]
+    if name not in COMMANDS:
+        usage()
+        sys.exit(1)
+    COMMANDS[name][0](Band(), sys.argv[2:])
+
+
+if __name__ == "__main__":
+    main()

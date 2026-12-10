@@ -29,3 +29,8 @@ Homestead.json
 .env.production
 .phpactor.json
 auth.json
+
+# braccialetto
+tmp/
+__pycache__/
+files/apk/*.apk

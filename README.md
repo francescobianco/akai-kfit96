@@ -1,1 +1,182 @@
 # akai-kfit96
+
+Controllo del braccialetto **Akai K-FIT96** da Linux via Bluetooth LE, senza l'app ufficiale.
+Dentro è un braccialetto TJD (Shenzhen Teng Jin Da) col protocollo **Lefun**, lo stesso del
+`Fit-Here` documentato in `../id115plus/devices/Fit-Here/`.
+
+## Dispositivo
+
+| Campo | Valore |
+|---|---|
+| Nome BLE | `K-FIT96` |
+| MAC | `EC:79:A5:31:53:0D` (public, già abbinato; sul pc è su `hci1`) |
+| Manufacturer data | chiave `0x79EC`, `a5 31 53 0d 54 4a 44 52` = resto del MAC + `TJDR` |
+| Firmware (cmd `0x00`) | tipo `O19 `, vendor `TJDP`, hardware 1.1, software 8.2, support code `27ff`, dev type `1bf0` |
+| Device Information | modello/seriale `000-100`, firmware `001.0A`, hardware `001.01`, software `001.0B`, produttore `TJD-Lab` |
+| PnP ID (`2A50`) | `02 093a 0a05 0002` (vendor USB `0x093A`) |
+| Chip | **OnMicro OM6621DQ** (`devIcMseries ONM`, `devIcMcode 6621DQ`, dal server TJD) |
+| OTA | servizio `FE59` con caratteristiche Nordic Secure DFU (`8ec90001`/`8ec90002`), implementato dall'SDK OnMicro |
+| Schermo (cmd `0x39`) | `01 0050 00a0 0019`: tipo 1, 80×160, push max 25 → series code `type1-dpi80x160-size25` |
+| Altri servizi | `180F` batteria, `1812` HID, `FEE7` (WeChat), `E7FE` |
+| devId (cmd `0x57`) | `3e 80` = **16000**: id del modello per il server OTA |
+| App ufficiale | **Lefun Health** 2.9.7 (`com.tjd.tjdmainS2`), APK in `files/apk/` (non versionato, 173 MB) |
+| QR sul display | `http://dw.ss-tjd.com/download/en4.html` (foto in `files/original-qr-code-app.jpeg`) |
+
+## Uso rapido
+
+```shell
+./kfit96 info                    # firmware, batteria, ora, profilo, impostazioni
+./kfit96 battery                 # batteria in %
+./kfit96 time                    # ora del braccialetto, accanto a quella del pc
+./kfit96 settime                 # imposta l'orologio all'ora locale
+./kfit96 alarms                  # mostra le 5 sveglie
+./kfit96 alarms load             # programma le sveglie da alarms.txt (max 5 orari)
+./kfit96 alarms clear            # spegne tutte le sveglie
+./kfit96 alarm 0 07:30 MON-FRI   # una sveglia (slot 0-4); giorni: SAT,SUN, all, once
+./kfit96 alarm 0 off             # spegne (o riaccende con on) una sveglia
+./kfit96 profile gender=male age=40 height=178 weight=75
+./kfit96 goal 8000               # obiettivo passi
+./kfit96 format 24 km            # formato ora 12|24 e unità km|mi
+./kfit96 lift on                 # alza il polso per accendere lo schermo
+./kfit96 sedentary on 45         # promemoria sedentarietà ogni 45 minuti
+./kfit96 hydration on 90         # promemoria per bere ogni 90 minuti
+./kfit96 antilost off            # avviso di disconnessione
+./kfit96 find                    # fa vibrare il braccialetto
+./kfit96 notify ciao             # notifica SMS
+./kfit96 notify -t whatsapp ciao # altri tipi: wechat qq facebook twitter linkedin line kakaotalk
+./kfit96 call "Mamma"            # chiamata in arrivo
+./kfit96 camera on               # scatto remoto (gli scatti si vedono con live)
+./kfit96 steps all               # passi, distanza, calorie degli ultimi 7 giorni
+./kfit96 activity 1              # dettaglio attività di ieri
+./kfit96 sleep                   # sonno di oggi, con le fasi
+./kfit96 measure hr              # misura il battito adesso (anche spo2, bp)
+./kfit96 history hr              # storico delle misure
+./kfit96 live 0                  # eventi dal braccialetto fino a Ctrl+C
+./kfit96 raw 0400                # comando grezzo: primo byte = comando
+```
+
+Variabili d'ambiente: `MAC` (default `EC:79:A5:31:53:0D`), `TIMEOUT` in secondi (default 3),
+`DEBUG=1` per vedere i frame in esadecimale.
+
+Lo script parla con BlueZ via D-Bus (dipendenze: `python3-dbus`, `python3-gi`), trova da solo
+l'adattatore su cui è il braccialetto e si connette se serve. Il braccialetto deve essere già
+abbinato.
+
+## Protocollo Lefun
+
+Servizio `18D0`: si scrive su `2D01` (write without response) e le risposte arrivano come
+notifiche su `2D00`.
+
+```
+richiesta  AB  len  cmd  parametri…  crc
+risposta   5A  len  cmd  parametri…  crc
+```
+
+`len` è la lunghezza dell'intero frame (crc compreso), massimo 20 byte. Il `crc` è un
+CRC-8/MAXIM (polinomio riflesso `0x8C`, valore iniziale 0) su tutti i byte che lo precedono.
+Molti comandi hanno come primo parametro l'operazione: `00` = leggi, `01` = scrivi; la risposta a
+una scrittura è `01 01` se accettata. I numeri su più byte sono big endian, gli anni sono
+`anno - 2000`.
+
+| Cmd | Nome | Richiesta | Risposta |
+|---|---|---|---|
+| `00` | firmware | — | support code (LE), dev type, tipo (4 ASCII), hw, sw, vendor (4 ASCII) |
+| `01` | bonding | — | stato |
+| `02` | impostazioni | `op [option1 ampm unità]` | `00 option1 ampm unità`; ampm 0 = 24h, unità 0 = km |
+| `03` | batteria | — | percentuale |
+| `04` | ora | `op [aa mm gg hh mm ss]` | `00 aa mm gg hh mm ss` |
+| `05` | sveglia | `00` / `01 slot on ripetizioni durata giorni hh mm` | in lettura 5 risposte, una per slot |
+| `06` | profilo | `op [sesso cm kg età]` | sesso 1 = maschio |
+| `07` | pagine UI | `op [maschera16]` | |
+| `08` | funzioni | `op [maschera16]` | bit 0 alza polso, 1 sedentarietà, 2 idratazione, 3 camera, 5 anti-smarrimento |
+| `09` | trova braccialetto | — | `01` |
+| `0A` | trova telefono | (dal braccialetto) | |
+| `0B` | intervallo sedentarietà | `op [minuti]` | |
+| `0C` | intervallo idratazione | `op [minuti]` | |
+| `0D` | camera remota | `on` | `01` |
+| `0E` | scatto | (dal braccialetto) | |
+| `0F` | avvia misura PPG | tipo (`01` battito, `02` pressione, `04` SpO2) | tipo, esito |
+| `10` | risultato PPG | (dal braccialetto) | tipo, valore (pressione: 2 byte) |
+| `11` | storico PPG | tipo | un record per risposta: tipo tot cur data ora valore |
+| `12` | passi del giorno | giorni fa (0-6) | giorni aa mm gg passi(4) metri(4) calorie(4) |
+| `13` | attività del giorno | giorni fa | un record per risposta: tot cur data hh mm passi(2) metri(2) cal(2) |
+| `14` | durata sonno | giorni fa | giorni aa mm gg minuti(2) |
+| `15` | fasi del sonno | giorni fa | tot(2) cur(2) data hh mm tipo (1 sveglio, 2 leggero, 3 profondo) |
+| `17` | notifica | tipo pezzi pezzo [tipo esteso] testo UTF-8 | a pezzi di 13 byte (12 col tipo esteso) |
+| `21` | lingua | codice | `01` |
+| `22` | sconosciuto | `op [16 bit]` | letto `1fff` |
+| `25` | obiettivo passi | `op [32 bit]` | letto `10000` |
+| `27` | musica | (dal braccialetto) | 1 play/pausa, 2 avanti, 3 indietro |
+| `2A` | meteo | | non ancora usato |
+| `57` | id univoco | `00` | 2 byte big endian: il `devId` del modello (16000) |
+
+Riferimento per la decodifica: il driver Lefun di Gadgetbridge
+(`app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/lefun/`). Tutti i comandi di
+lettura dell'elenco sono stati verificati su questo braccialetto il 2026-12-10, come la scrittura
+di ora e sveglie.
+
+### Stato al 2026-12-10
+
+- Al primo collegamento l'orologio segnava `2000-01-01 16:17`: impostato con `settime`.
+- Profilo di fabbrica: maschio, 170 cm, 60 kg, 18 anni; obiettivo 10000 passi; 5 sveglie vuote.
+- Funzioni `0x0028` (camera e anti-smarrimento accesi), pagine UI `0x00ff`.
+
+## App ufficiale e firmware
+
+APK scaricato dal CDN TJD:
+`https://cdn-overseas.sz-tjd.com/pro/apk/Lefun_Google_AD_v2.9.7_2026062519_2026-06-25_1958.apk`
+(sha256 `996fc2c335b267ef49e96546146da7856d25e17b9abbf82e98d8c36d5a069dc8`), trovato nel bundle
+JS della pagina `https://h5-overseas.sz-tjd.com/download/en`, dove porta il QR del braccialetto.
+Decompilato con jadx 1.5.7 in `tmp/jadx/` (non versionato). L'SDK del protocollo è in
+`com/tjd/lefun/sdk/` (comandi in `ble/BleWatchServiceImpl.java`, parser in
+`device/work/analyzer/`): copre molti più comandi di Gadgetbridge.
+
+L'APK **non contiene firmware**. L'app li chiede al server:
+
+```
+POST https://app-overseas.sz-tjd.com/overseas/api/app/device/manage/getOtaInfo
+     (Cina: https://app.ss-tjd.com/...)
+Content-Type: application/json
+Authorization: <token di login>
+App-Type: lefun_health   Platform-Source: android   Server-Version: 2.8.0   App-Version: 2.9.7
+
+{"devId": 16000, "softwareVersion": "8.2"}
+```
+
+La risposta (`OtaInfoData`) ha `upPath`/`upFileName`/`upFileSize` (il firmware), `uiPath`/
+`uiFileName` (risorse grafiche), `softwareVersion`, `otaSoftwareVersionMin`/`Max`, `vendorCode`.
+Senza token il server risponde `{"code":11015,"msg":"未登录"}` (non autenticato), e non c'è un
+login ospite: serve un account Lefun (`api/app/cuser/authcenter/user/login/password` o
+`.../login/verification`).
+
+### Tentativo del 2026-12-10
+
+Con un account Lefun (login con codice email: `verification/code/get` con
+`verificationType "2"`, poi `user/login/verification` con `loginTripartiteType "02"`,
+`loginType "2"`) il token si ottiene in `data.tokenVo.token` e va passato così com'è in
+`Authorization`. Lo script `./lefun-ota --code` fa tutto questo.
+
+`getOtaInfo` sul server overseas risponde `200 获取ota升级信息` ma con tutti i campi `null` per
+`devId 16000`, qualunque `softwareVersion` (assente, vuota, `0.0`, `1.0`, `8.0`–`8.2`): per
+questo modello il server non pubblica firmware, almeno finché il braccialetto non è associato
+all'account. Il server cinese (`app.ss-tjd.com`) non accetta il token overseas (`401`).
+L'OTA dei chip Nordic passa da `com/tjd/lefun/sdk/device/work/nordicsemi/DfuOTAImpl.java`,
+con lo stesso `getOtaInfo`.
+
+Il 2026-12-10 il braccialetto è stato associato all'account con
+`POST api/app/device/manage/bindingDevice`:
+
+```json
+{"devId": "16000", "devName": "K-FIT96", "firmwareVersion": "8.2", "hardwareVersion": "1.1",
+ "macAddr": "EC:79:A5:31:53:0D", "btName": null,
+ "internalNumberAscii": "4F313920", "internalNumberString": "O19 ",
+ "vendorNumberAscii": "544A4450", "vendorNumberString": "TJDP",
+ "vendorType": "1", "seriesCode": "type1-dpi80x160-size25"}
+```
+
+Risposta `绑定设备成功` con la scheda del modello: `companyId 105`, `devIcMseries ONM`,
+`devIcMcode 6621DQ`, schermo `LCD-TFT` 80x160, `seriesCode type1-dpi80x160-size36`, elenco
+`supports` e `messagesCode`. Anche da associato, `getOtaInfo` resta vuoto per qualsiasi versione:
+**TJD non pubblica firmware per il K-FIT96** (devId 16000) sul server overseas. Per avere il
+firmware originale resta il dump dal chip (SWD sull'OM6621) o la cattura di un'OTA, se mai
+comparirà.

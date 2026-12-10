@@ -1,0 +1,20 @@
+{
+  "otaId": null,
+  "hardwareVersion": null,
+  "softwareVersion": null,
+  "softwareVersionCode": null,
+  "discrPath": null,
+  "upPath": null,
+  "upFileName": null,
+  "upFileSize": null,
+  "uiPath": null,
+  "uiFileName": null,
+  "otaSoftwareVersionMin": null,
+  "otaSoftwareVersionMax": null,
+  "whetherWindows": null,
+  "devId": "16000",
+  "devName": null,
+  "vendorCode": null,
+  "devSeriesCode": null,
+  "devTypeValue": null
+}
