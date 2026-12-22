@@ -500,6 +500,17 @@ Cosa manca, in ordine:
 
 Finché mancano 1 e 2, la via sicura resta aprirlo per l'ISP via UART (`om6621-isp`).
 
+### Dump senza radio: idee valutate (2026-12-22, non provate)
+
+- **Nome o advertising che cambia con i byte della flash**: serve lo stack BLE, che
+  sull'OM6621D sta nella flash dello stock. Stesso blocco di qualsiasi canale radio.
+- **Schermo filmato dal telefono**: il dumper disegna una griglia di blocchi 4×4 sull'80×160
+  (circa 800 bit per immagine, con numero di blocco e controllo), un programma ricostruisce i
+  byte dal video: 512 KB in circa 15–30 minuti. Servono i pin e il controller del display.
+- **Retroilluminazione o vibro**: un solo pin, ma decine di bit al secondo: solo per pochi KB.
+- **Ritorno allo stock**: il dumper scritto in una zona libera, che alla fine ripristina la voce
+  dell'MBR dello stock. Se si blocca prima, resta solo la UART: è un colpo solo.
+
 ### Ricerca di un firmware OM6621D pubblico (2026-12-22): nessuno trovato
 
 | Fonte | Cosa c'è | OM6621? |
