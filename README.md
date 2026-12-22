@@ -371,6 +371,50 @@ Cercato su GitHub per nome del chip e per file e funzioni tipici dell'SDK (`onmi
   `OmBleIspStudio`), scritto per l'OM6626: da verificare se il protocollo ISP della ROM
   dell'OM6621 è lo stesso, perché sarebbe il recupero via UART col pin BOOT.
 
+### `om_isp.py` e l'OM6621 (confronto del 2026-12-22, senza hardware)
+
+`om_isp.py` di OpenDisplay (commit corrente di `targets/onmicro-om6626/tools/`) è stato confrontato
+con il client della ROM dell'**HS6620D**, il predecessore dell'OM6621, ricostruito da
+[kagaimiq/huntersun](https://github.com/kagaimiq/huntersun) (`hs6620d/dlmode/hsproto.py`,
+`teshing.py`). L'OM6621 sta in mezzo ai due: se i due estremi coincidono, è molto probabile che
+coincida anche lui. Non è stato provato su un OM6621: serve aprire il braccialetto.
+
+**Uguale sui due chip (quindi probabile anche sull'OM6621):**
+
+| | HS6620D (2017–2019) | OM6626 (`om_isp.py`) |
+|---|---|---|
+| risveglio | `DB DE`, pausa | `DB DE`, pausa |
+| trama | `10 02` dati `10 03` XOR, `0x10` raddoppiato | identica |
+| intestazione | 16 bit BE: lunghezza 11 bit, tipo 3 bit, contatore 2 bit | identica (`seq<<6 \| 0x10 \| len>>8` = tipo 2) |
+| eco / sincronizzazione | `0x001` (tipo 0, cmd 01) → `00 01 01` | `00 01 01` |
+| velocità | `0x003` + baud BE32 | `00 05 03` + baud BE32 |
+| leggi registro | `0x20D` + `20` + indirizzo BE32 | `0x0D` + `20` + indirizzo BE32 |
+| scrivi registro | `0x20E` + `20` + indirizzo + valore | `0x0E` + `20` + indirizzo + valore |
+| pin BOOT / UART | GPIO4 (DL), TX GPIO5, RX GPIO6 (clone di Mi Band) | GPIO4, GPIO5, GPIO6 |
+
+La guida OM6621E conferma GPIO4 come pin BOOT e l'ISP via UART, e il forum OnMicro offre
+`OmBleIspStudio` anche per l'OM6621E: è lo strumento da cui OpenDisplay ha ricavato il protocollo.
+
+**Diverso o non verificabile per l'OM6621D:**
+
+- **watchdog**: `om_isp.py` scrive `0x6666` nel registro `0x400E00E8` (chiave del watchdog
+  dell'OM6626) per non far chiudere la sessione dopo ~10 s. Sull'OM6621 a quell'indirizzo c'è
+  la PMU (come sull'HS6620D) ma con registri ignoti: **questa scrittura non va fatta su un OM6621
+  senza conoscerne la mappa**;
+- **area app**: lo script vuole che la ROM metta la partizione a `0x4000` e sia lunga al massimo
+  `0x51000`, flash da 1 MiB. Sull'OM6621 l'intestazione dell'app è a `0x403000` (MBR di 12 KB)
+  in cuktech e vibe-pencil, a `0x404000` nell'R13; l'OM6621E del manuale ha 512 KB. Lo script
+  si fermerebbe con un errore dopo aver dichiarato la partizione;
+- **voce MBR**: legge la voce dell'app a `0x1000 + 0x17E` con CRC16-XMODEM. Il tipo `0x60` per
+  l'app coincide con quanto visto sul caricatore OM6621P (cuktech), la posizione no è verificata;
+- **`info`** manda `01 00` + 6.000.000 BE32 + 4 zeri: significato del parametro ignoto sull'OM6621.
+
+**In pratica**: per un OM6621 aperto con UART su GPIO5/6 e GPIO4 a massa, la parte sicura da
+provare per prima è solo sincronizzazione ed eco (`00 01 01`) e la lettura di un registro noto
+(`0x0D`), con un client derivato da questo che **non** tocca il watchdog e non scrive. Poi la
+lettura della flash (`0x02`) per il dump completo, prima di ogni scrittura. `om_isp.py selftest`
+passa (8 prove, senza porta seriale).
+
 L'SDK OM6621 resta da chiedere a OnMicro o a un distributore (forum `bbs.onmicro.com.cn`, area
 OM6621D, con registrazione).
 
