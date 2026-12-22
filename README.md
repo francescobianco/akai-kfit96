@@ -348,6 +348,32 @@ scarica più dal mirror `rafavi.com` (risponde "Origin unavailable").
 - Il fork `onmicro/zephyr` dell'organizzazione OnMicro su GitHub è una copia normale di Zephyr;
   `OnMicro/OM6626_SDK`, citato da freeink, non esiste più.
 
+### Ricerca dell'SDK OM6621D completo (2026-12-22)
+
+Cercato su GitHub per nome del chip e per file e funzioni tipici dell'SDK (`onmicro_dfu.c`,
+`onmicro_dfu_config.h`, `pmu_xtal32m_x2_startup`, `0x46533252`, `CreateFwTool`, `plf/hs6621`,
+`OM6621_DFP`, `OMBleIspStudio`). **Non c'è.** Cosa si trova:
+
+- solo SDK della generazione nuova: OM6626 in [zxcirr/freeink](https://github.com/zxcirr/freeink)
+  (estratto) e [kelly558/demo9](https://github.com/kelly558/demo9), OM6627 completo con
+  documentazione in [Liqiao12345/om6627-sdk](https://github.com/Liqiao12345/om6627-sdk). Hanno
+  driver, registri e linker script propri (`hal/device/common/*_reg.h`, `OM_SDK`) e non nominano
+  mai l'OM6621: non sono compatibili garantiti;
+- dell'SDK HS6621/OM6621 solo gli esempi di
+  [zhihong1469/vibe-pencil](https://github.com/zhihong1469/vibe-pencil), che rimandano a
+  `lib/`, `stack/plf/hs6621/`, `hardware/` non inclusi;
+- CANDY-HOUSE (serratura Sesame 5) aveva il firmware su OM6621 in
+  `CANDY-HOUSE/SesameOS3_OM6621_2933`, citato in `biz.candyhouse.co` (`src/constants/cmdCode.js`):
+  oggi il repository risponde 404, non compare tra le copie di GitHub né nella Wayback Machine
+  (Software Heritage rifiuta l'accesso automatico);
+- [OpenDisplay/Firmware_Unified](https://github.com/OpenDisplay/Firmware_Unified) ha
+  `targets/onmicro-om6626/tools/om_isp.py`, un client libero per l'ISP OnMicro (quello di
+  `OmBleIspStudio`), scritto per l'OM6626: da verificare se il protocollo ISP della ROM
+  dell'OM6621 è lo stesso, perché sarebbe il recupero via UART col pin BOOT.
+
+L'SDK OM6621 resta da chiedere a OnMicro o a un distributore (forum `bbs.onmicro.com.cn`, area
+OM6621D, con registrazione).
+
 ### Cosa cambia per noi
 
 - L'OTA con un'immagine nostra è **plausibile senza firma** (come sull'R13), ma va provato.
