@@ -79,6 +79,7 @@ circa un quarto d'ora (batteria all'82 %), perdendo l'ora impostata il 2026-12-1
 ./kfit96 live 0                  # eventi dal braccialetto fino a Ctrl+C
 ./kfit96 raw 0400                # comando grezzo: primo byte = comando
 ./dfu-select                     # select in sola lettura sul DFU (FE59): max, offset, CRC
+./om6621-isp sync                # ISP della ROM via UART, solo lettura (braccialetto aperto)
 ```
 
 Variabili d'ambiente: `MAC` (default `EC:79:A5:31:53:0D`), `TIMEOUT` in secondi (default 3),
@@ -414,6 +415,41 @@ provare per prima è solo sincronizzazione ed eco (`00 01 01`) e la lettura di u
 (`0x0D`), con un client derivato da questo che **non** tocca il watchdog e non scrive. Poi la
 lettura della flash (`0x02`) per il dump completo, prima di ogni scrittura. `om_isp.py selftest`
 passa (8 prove, senza porta seriale).
+
+### `om6621-isp`: client ISP in sola lettura
+
+Scritto da zero (questo repository è MIT, `om_isp.py` è GPL-3.0) sul protocollo comune
+descritto sopra. Mai provato su un OM6621.
+
+Collegamenti, con il braccialetto aperto: GPIO4 (BOOT) a massa all'accensione, UART del chip
+su GPIO5 (TX) e GPIO6 (RX) incrociati con l'adattatore, livelli a 3,3 V, massa in comune.
+I pad di questi pin sul circuito del K-FIT96 sono ancora da trovare.
+
+```shell
+./om6621-isp --port /dev/ttyUSB0 sync                 # risveglio, eco, 921600 baud
+./om6621-isp --slow sync                              # resta a 115200
+./om6621-isp reg 0x40000000 0x400E0000                # registri a 32 bit (indirizzi del bus)
+./om6621-isp read 0x0 0x1000 mbr.bin                  # un pezzo della flash
+./om6621-isp dump files/firmware/kfit96-flash.bin     # 512 KB, due passate (--base, --size)
+./om6621-isp selftest                                 # 8 prove con una ROM simulata
+```
+
+- **Sola lettura per costruzione**: ogni trama passa da `allowed()` prima della porta, e solo
+  quattro sono ammesse: eco `00 01 01`, cambio velocità `00 05 03` (solo 115200 o 921600),
+  lettura registro `0D 20 <ind>` e lettura flash `02 <ind> <len ≤ 0x400>`. Scrittura (`03`),
+  partizione (`0C`), scrittura registri (`0E`), info (`01`, parametro non capito su questo chip)
+  e i comandi di cancellazione, blocco SWD, protezione e cifratura vengono rifiutati; il selftest
+  lo verifica, e verifica che dopo un dump sulla linea siano passate solo trame ammesse.
+- **Watchdog non fermato** (sarebbe una scrittura): se la ROM chiude la sessione, la lettura in
+  corso va in timeout, lo script risincronizza e riprende dallo stesso blocco (fino a 8 volte
+  per blocco).
+- **Dump**: due passate complete; i blocchi diversi si rileggono finché due letture
+  coincidono. Non sovrascrive un file esistente e scrive accanto lo `.sha256`.
+- **Da verificare al primo collegamento**: se gli indirizzi di `read` sono offset nella flash
+  (come sull'OM6626, dove `0x1000` è l'MBR) o indirizzi del bus (`0x400000`), e la dimensione
+  della flash dell'OM6621DQ (512 KB se è come l'OM6621E). Partire con `read 0x0 0x1000`.
+- DTR e RTS restano bassi all'apertura della porta: su alcuni adattatori sono collegati a reset
+  o BOOT.
 
 L'SDK OM6621 resta da chiedere a OnMicro o a un distributore (forum `bbs.onmicro.com.cn`, area
 OM6621D, con registrazione).

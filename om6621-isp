@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+"""Read-only UART ISP client for the OnMicro OM6621 ROM bootloader.
+
+The protocol is the ROM's, the same on the HS6620D (kagaimiq/huntersun, hsproto.py) and on the
+OM6626 (OpenDisplay's om_isp.py, checked on hardware), so most likely on the OM6621 in between
+too. Never tried on an OM6621: see "om_isp.py e l'OM6621" in the README.
+
+Wiring: GPIO4 (BOOT) to GND at power-up keeps the chip in ISP mode; the ROM's UART is GPIO5 (TX
+from the chip) and GPIO6 (RX into the chip), 3.3 V levels, 115200 8N1 at start.
+
+Read only, by construction: send() refuses every frame but these four.
+
+  link   00 01 01                       echo, used as sync
+  link   00 05 03 <baud BE32>           switch the UART rate (not with --slow)
+  cmd    0D 20 <addr BE32>              read a 32-bit register (bus address)
+  cmd    02 <addr BE32> <len BE32>      read flash, len <= 0x400 (flash offset)
+
+Never sent: write (03), partition (0C), register write (0E), chip info (01: its argument is
+not understood on this chip), erase, SWD lock, protection or encryption commands. The
+watchdog is not paused, since that is a register write: the ROM may end the session after a
+few seconds, so every read that times out reopens the session and continues where it stopped.
+
+Framing: 10 02 | payload, 0x10 doubled | 10 03 | xor of the payload (doubled if 0x10).
+Payload: 16-bit big-endian header, length (11 bits) | type << 11 | counter << 14, then the body.
+Link frames are type 0 with counter 0, commands type 2.
+
+Uso:
+  ./om6621-isp [--port /dev/ttyUSB0] [--slow] sync
+  ./om6621-isp reg 0x40000000 [...]               registri a 32 bit
+  ./om6621-isp read 0x0 0x1000 out.bin            un pezzo della flash
+  ./om6621-isp dump out.bin [--size 0x80000]      tutta la flash, letta due volte
+  ./om6621-isp selftest                           prove senza porta seriale
+"""
+import argparse
+import hashlib
+import os
+import sys
+import time
+
+DLE, STX, ETX = 0x10, 0x02, 0x03
+CHUNK = 0x400
+FAST_BAUD = 921600
+SLOW_BAUD = 115200
+T_LINK, T_CMD = 0, 2
+OP_READ, OP_REG = 0x02, 0x0D
+ECHO = bytes([0x00, 0x01, 0x01])
+
+
+class IspError(Exception):
+    pass
+
+
+class Refused(IspError):
+    """A frame the read-only rule does not allow: it never reaches the port."""
+
+
+# ------------------------------------------------------------------------------------ framing --
+
+def frame(payload: bytes) -> bytes:
+    x = 0
+    out = bytearray((DLE, STX))
+    for b in payload:
+        x ^= b
+        out += bytes((DLE, DLE)) if b == DLE else bytes((b,))
+    out += bytes((DLE, ETX))
+    out += bytes((DLE, DLE)) if x == DLE else bytes((x,))
+    return bytes(out)
+
+
+def header(length: int, ptype: int, counter: int) -> bytes:
+    if length > 0x7FF:
+        raise IspError("frame body too long")
+    return ((length & 0x7FF) | (ptype & 7) << 11 | (counter & 3) << 14).to_bytes(2, "big")
+
+
+def split(payload: bytes):
+    """(type, counter, body) of a received payload."""
+    if len(payload) < 2:
+        raise IspError(f"short frame {payload.hex(' ')}")
+    h = int.from_bytes(payload[:2], "big")
+    body = payload[2:]
+    if len(body) != h & 0x7FF:
+        raise IspError(f"length {h & 0x7FF} but {len(body)} bytes: {payload.hex(' ')}")
+    return (h >> 11) & 7, h >> 14, body
+
+
+def allowed(payload: bytes) -> None:
+    """The whole read-only rule. Raises Refused for anything else."""
+    ptype, _, body = split(payload)
+    if ptype == T_LINK:
+        if body == ECHO[2:]:
+            return
+        if len(body) == 5 and body[0] == 0x03 and int.from_bytes(body[1:], "big") in (SLOW_BAUD, FAST_BAUD):
+            return
+    elif ptype == T_CMD and body:
+        if body[0] == OP_REG and len(body) == 6 and body[1] == 0x20:
+            return
+        if body[0] == OP_READ and len(body) == 9 and 0 < int.from_bytes(body[5:9], "big") <= CHUNK:
+            return
+    raise Refused(f"frame {payload.hex(' ')} is not one of the four read-only frames")
+
+
+# ----------------------------------------------------------------------------------- the link --
+
+class Isp:
+    def __init__(self, port, fast=True, log=print):
+        self.port = port
+        self.fast = fast
+        self.counter = 0
+        self.log = log
+        self.open = False
+
+    def send(self, payload: bytes) -> None:
+        allowed(payload)
+        self.port.write(frame(payload))
+
+    def _byte(self, deadline: float) -> int:
+        while time.monotonic() < deadline:
+            b = self.port.read(1)
+            if b:
+                return b[0]
+        raise TimeoutError("no answer from the ROM")
+
+    def recv(self, timeout: float) -> bytes:
+        deadline = time.monotonic() + timeout
+        prev = None
+        while True:                        # skip to 10 02
+            b = self._byte(deadline)
+            if prev == DLE and b == STX:
+                break
+            prev = None if prev == DLE and b == DLE else b
+        data, x = bytearray(), 0
+        while True:
+            b = self._byte(deadline)
+            if b == DLE:
+                b = self._byte(deadline)
+                if b == ETX:
+                    c = self._byte(deadline)
+                    if c == DLE:
+                        self._byte(deadline)
+                    if c != x:
+                        raise IspError(f"checksum {c:#04x}, computed {x:#04x}")
+                    return bytes(data)
+                if b != DLE:
+                    raise IspError(f"bad escape 10 {b:02x}")
+            data.append(b)
+            x ^= b
+
+    def link(self, body: bytes, timeout: float) -> bytes:
+        self.send(header(len(body), T_LINK, 0) + body)
+        return self.recv(timeout)
+
+    def command(self, body: bytes, timeout: float = 3.0) -> bytes:
+        payload = header(len(body), T_CMD, self.counter) + body
+        self.send(payload)
+        self.counter += 1
+        ptype, _, rep = split(self.recv(timeout))
+        if ptype != T_CMD or not rep or rep[0] != body[0]:
+            raise IspError(f"answer {rep.hex(' ')} to command {body[0]:#04x}")
+        return rep[1:]
+
+    # -- session --
+
+    def sync(self, tries: int = 60) -> None:
+        """Wake the ROM and echo until it answers, at 115200 or at the fast rate (a session
+        earlier in this power-up may have left it there)."""
+        rates = (SLOW_BAUD, FAST_BAUD) if self.fast else (SLOW_BAUD,)
+        for i in range(tries):
+            self.port.baudrate = rates[i % len(rates)]
+            self.port.write(b"\xdb\xde")
+            time.sleep(0.3)
+            self.port.reset_input_buffer()
+            try:
+                if self.link(ECHO[2:], 0.25) == ECHO:
+                    self.counter = 0
+                    return
+            except (TimeoutError, IspError):
+                pass
+        raise IspError("no sync: GPIO4 to GND at power-up? TX/RX crossed? 3.3 V levels?")
+
+    def set_fast(self) -> None:
+        if not self.fast or self.port.baudrate == FAST_BAUD:
+            return
+        rep = self.link(bytes([0x03]) + FAST_BAUD.to_bytes(4, "big"), 0.5)
+        ptype, _, body = split(rep)
+        if ptype != T_LINK or len(body) != 5 or body[0] != 0x03:
+            raise IspError(f"rate switch refused: {rep.hex(' ')}")
+        time.sleep(0.3)
+        self.port.baudrate = int.from_bytes(body[1:5], "big")
+        self.port.reset_input_buffer()
+        if self.link(ECHO[2:], 0.5) != ECHO:
+            raise IspError("no echo after the rate switch")
+
+    def session(self) -> None:
+        self.sync()
+        self.set_fast()
+        self.open = True
+
+    def retrying(self, what, fn, tries: int = 8):
+        """fn() inside an open session; on a timeout or a bad frame, reopen and try again."""
+        for attempt in range(tries):
+            try:
+                if not self.open:
+                    self.session()
+                return fn()
+            except Refused:
+                raise
+            except (TimeoutError, IspError) as e:
+                self.open = False
+                self.log(f"  {what}: {e}; riapro la sessione ({attempt + 1}/{tries})")
+        raise IspError(f"{what}: gave up after {tries} sessions")
+
+    # -- the two reads --
+
+    def reg(self, addr: int) -> int:
+        def once():
+            r = self.command(bytes([OP_REG, 0x20]) + addr.to_bytes(4, "big"))
+            if len(r) < 4:
+                raise IspError(f"short register answer {r.hex(' ')}")
+            return int.from_bytes(r[:4], "big")
+        return self.retrying(f"registro {addr:#010x}", once)
+
+    def read_chunk(self, addr: int, n: int) -> bytes:
+        def once():
+            r = self.command(bytes([OP_READ]) + addr.to_bytes(4, "big") + n.to_bytes(4, "big"))
+            got = int.from_bytes(r[:4], "big", signed=True)
+            if got != n or len(r) < 4 + n:
+                raise IspError(f"read {addr:#x}+{n:#x}: ROM status {got}, {len(r) - 4} bytes")
+            return r[4:4 + n]
+        return self.retrying(f"lettura {addr:#x}", once)
+
+    def read(self, addr: int, n: int, progress=None) -> bytes:
+        out = bytearray()
+        while len(out) < n:
+            k = min(CHUNK, n - len(out))
+            out += self.read_chunk(addr + len(out), k)
+            if progress:
+                progress(len(out), n)
+        return bytes(out)
+
+
+def dump(isp: Isp, base: int, size: int, log=print):
+    """Two full passes; chunks that differ are read again until two reads agree."""
+    passes = []
+    for p in (1, 2):
+        t0 = time.monotonic()
+        passes.append(isp.read(base, size, lambda d, t, p=p: log(f"\r  passata {p}: {d * 100 // t:3d}%", end="")))
+        log(f"\r  passata {p}: {size:#x} byte in {time.monotonic() - t0:.0f} s")
+    a, b = passes
+    img = bytearray(a)
+    bad = [o for o in range(0, size, CHUNK) if a[o:o + CHUNK] != b[o:o + CHUNK]]
+    for o in bad:
+        k = min(CHUNK, size - o)
+        seen = [a[o:o + k], b[o:o + k]]
+        for _ in range(6):
+            seen.append(isp.read_chunk(base + o, k))
+            agree = [x for x in seen if seen.count(x) >= 2]
+            if agree:
+                img[o:o + k] = agree[0]
+                break
+        else:
+            raise IspError(f"chunk {base + o:#x}: no two reads agree")
+    return bytes(img), len(bad)
+
+
+# ---------------------------------------------------------------------------------------- CLI --
+
+def open_port(name: str):
+    import serial  # pyserial, only for the real port
+    s = serial.Serial()
+    s.port, s.baudrate, s.timeout = name, SLOW_BAUD, 0.05
+    s.rts = False          # DTR/RTS untouched: some adapters wire them to reset or BOOT
+    s.dtr = False
+    s.open()
+    return s
+
+
+def num(v: str) -> int:
+    return int(v, 0)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--port", default="/dev/ttyUSB0")
+    ap.add_argument("--slow", action="store_true", help="resta a 115200, niente cambio di velocità")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("selftest")
+    sub.add_parser("sync")
+    sub.add_parser("reg").add_argument("addr", type=num, nargs="+")
+    p = sub.add_parser("read")
+    p.add_argument("addr", type=num)
+    p.add_argument("len", type=num)
+    p.add_argument("out")
+    p = sub.add_parser("dump")
+    p.add_argument("out")
+    p.add_argument("--base", type=num, default=0)
+    p.add_argument("--size", type=num, default=0x80000)
+    a = ap.parse_args(argv)
+    if a.cmd == "selftest":
+        return selftest()
+    try:
+        isp = Isp(open_port(a.port), fast=not a.slow)
+        if a.cmd == "sync":
+            isp.session()
+            print(f"sincronizzato a {isp.port.baudrate} baud")
+        elif a.cmd == "reg":
+            for addr in a.addr:
+                print(f"{addr:#010x} = {isp.reg(addr):#010x}")
+        elif a.cmd == "read":
+            data = isp.read(a.addr, a.len)
+            open(a.out, "wb").write(data)
+            print(f"{a.len:#x} byte da {a.addr:#x} -> {a.out}")
+        elif a.cmd == "dump":
+            if os.path.exists(a.out):
+                raise IspError(f"{a.out} esiste già: non lo sovrascrivo")
+            img, fixed = dump(isp, a.base, a.size)
+            open(a.out, "wb").write(img)
+            digest = hashlib.sha256(img).hexdigest()
+            with open(a.out + ".sha256", "w") as f:
+                f.write(f"{digest}  {os.path.basename(a.out)}\n")
+            print(f"dump {a.out}: {a.size:#x} byte da {a.base:#x}, {fixed} blocchi riletti, sha256 {digest}")
+    except (IspError, TimeoutError, OSError) as e:
+        print(f"errore: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+# ----------------------------------------------------------------------------------- selftest --
+
+class FakeRom:
+    """A serial port playing the ROM: echo, rate switch, register and flash reads. It can drop
+    the session after a number of commands (the watchdog), and flip a bit in one read."""
+
+    def __init__(self, flash: bytes, drop_after=None, flaky_at=None):
+        self.flash, self.drop_after, self.flaky_at = flash, drop_after, flaky_at
+        self.baudrate, self.chip_baud = SLOW_BAUD, SLOW_BAUD
+        self.pending, self.written = bytearray(), []
+        self.commands, self.flaky_done = 0, False
+
+    def reset_input_buffer(self):
+        self.pending.clear()
+
+    def read(self, n=1):
+        out, self.pending = bytes(self.pending[:n]), self.pending[n:]
+        return out
+
+    def _reply(self, ptype, counter, body):
+        self.pending += frame(header(len(body), ptype, counter) + body)
+
+    def write(self, data):
+        if data == b"\xdb\xde":
+            return
+        self.written.append(bytes(data))
+        if self.baudrate != self.chip_baud:
+            return
+        stream = bytes(data)
+        payload, i, x = bytearray(), 2, 0
+        while not (stream[i] == DLE and stream[i + 1] == ETX):
+            i += 2 if stream[i] == DLE else 1
+            payload.append(stream[i - 1])
+        ptype, counter, body = split(bytes(payload))
+        if ptype == T_LINK and body == b"\x01":
+            self._reply(T_LINK, 0, b"\x01")
+        elif ptype == T_LINK and body[0] == 0x03:
+            self._reply(T_LINK, 0, body)
+            self.chip_baud = int.from_bytes(body[1:5], "big")
+        elif ptype == T_CMD:
+            self.commands += 1
+            if self.drop_after and self.commands > self.drop_after:   # watchdog: back to 115200
+                self.commands, self.chip_baud = 0, SLOW_BAUD
+                return
+            if body[0] == OP_REG:
+                self._reply(T_CMD, counter, body[:1] + (0x6621D000 + body[5]).to_bytes(4, "big"))
+            elif body[0] == OP_READ:
+                addr, n = int.from_bytes(body[1:5], "big"), int.from_bytes(body[5:9], "big")
+                chunk = bytearray(self.flash[addr:addr + n])
+                if self.flaky_at == addr and not self.flaky_done:
+                    chunk[0] ^= 0x40
+                    self.flaky_done = True
+                self._reply(T_CMD, counter, body[:1] + n.to_bytes(4, "big") + bytes(chunk))
+
+
+def quiet(*_a, **_k):
+    pass
+
+
+def t_frame_escapes():
+    assert frame(b"\x10\x05") == bytes.fromhex("10 02 10 10 05 10 03 15")
+    assert frame(b"\x11\x01").endswith(bytes.fromhex("10 03 10 10"))
+
+
+def t_header_matches_known_frames():
+    assert header(1, T_LINK, 0) + b"\x01" == ECHO
+    assert header(6, T_CMD, 3) == bytes([0xD0, 0x06])        # seq 3 << 6 | 0x10, as om_isp.py
+
+
+def t_refuses_everything_else():
+    port = FakeRom(bytes(16))
+    isp = Isp(port, log=quiet)
+    bad = [
+        header(9, T_CMD, 0) + bytes([0x03]) + bytes(8),                   # write
+        header(10, T_CMD, 0) + bytes([0x0C, 0x60]) + bytes(8),            # partition
+        header(10, T_CMD, 0) + bytes([0x0E, 0x20]) + bytes(8),            # register write
+        header(10, T_CMD, 0) + bytes([0x01, 0x00]) + bytes(8),            # chip info
+        header(1, T_CMD, 0) + bytes([0x00]),                              # erase all
+        header(9, T_CMD, 0) + bytes([OP_READ]) + bytes(4) + (CHUNK + 1).to_bytes(4, "big"),
+        header(5, T_LINK, 0) + bytes([0x03]) + (2000000).to_bytes(4, "big"),
+        header(2, T_LINK, 0) + bytes([0x01, 0x00]),
+    ] + [header(2, T_CMD, 0) + bytes([op, 0]) for op in (0x10, 0x11, 0x12, 0x16)]
+    for p in bad:
+        try:
+            isp.send(p)
+        except Refused:
+            continue
+        raise AssertionError(f"{p.hex(' ')} was not refused")
+    assert not port.written, "a refused frame reached the port"
+
+
+def t_reg_and_read():
+    flash = os.urandom(0x2345)
+    isp = Isp(FakeRom(flash), log=quiet)
+    assert isp.reg(0x40000007) == 0x6621D007
+    assert isp.read(0x100, 0x1234) == flash[0x100:0x1334]
+    assert isp.port.baudrate == FAST_BAUD
+
+
+def t_slow_stays_slow():
+    isp = Isp(FakeRom(bytes(0x800)), fast=False, log=quiet)
+    isp.read(0, 0x800)
+    assert isp.port.baudrate == SLOW_BAUD
+    assert not any(b"\x05\x03" in w for w in isp.port.written)
+
+
+def t_resumes_after_watchdog():
+    flash = os.urandom(0x8000)
+    isp = Isp(FakeRom(flash, drop_after=5), log=quiet)
+    assert isp.read(0, len(flash)) == flash
+
+
+def t_dump_fixes_a_bad_read():
+    flash = os.urandom(0x4000)
+    isp = Isp(FakeRom(flash, flaky_at=0x1800), log=quiet)
+    img, fixed = dump(isp, 0, len(flash), log=quiet)
+    assert img == flash and fixed == 1
+
+
+def t_only_four_frames_on_the_wire():
+    isp = Isp(FakeRom(os.urandom(0x3000), drop_after=3), log=quiet)
+    dump(isp, 0, 0x3000, log=quiet)
+    isp.reg(0x400E0000)
+    for w in isp.port.written:            # parse back every frame that was sent
+        payload, i = bytearray(), 2
+        while not (w[i] == DLE and w[i + 1] == ETX):
+            i += 2 if w[i] == DLE else 1
+            payload.append(w[i - 1])
+        allowed(bytes(payload))
+
+
+TESTS = [v for k, v in sorted(globals().items()) if k.startswith("t_")]
+
+
+def selftest() -> int:
+    failed = 0
+    for t in TESTS:
+        try:
+            t()
+        except Exception as e:  # noqa: BLE001 - report all
+            failed += 1
+            print(f"FAIL {t.__name__}: {type(e).__name__}: {e}")
+    print(f"selftest: {len(TESTS) - failed} passate" + (f", {failed} fallite" if failed else ""))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
