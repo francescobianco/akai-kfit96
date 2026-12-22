@@ -78,6 +78,7 @@ circa un quarto d'ora (batteria all'82 %), perdendo l'ora impostata il 2026-12-1
 ./kfit96 history hr              # storico delle misure
 ./kfit96 live 0                  # eventi dal braccialetto fino a Ctrl+C
 ./kfit96 raw 0400                # comando grezzo: primo byte = comando
+./dfu-select                     # select in sola lettura sul DFU (FE59): max, offset, CRC
 ```
 
 Variabili d'ambiente: `MAC` (default `EC:79:A5:31:53:0D`), `TIMEOUT` in secondi (default 3),
@@ -250,7 +251,23 @@ non è usata né da Lefun né dall'OM Toolbox.
 `6e40ff01-b5a3-f393-e0a9-e50e24dcca9e`, e pacchetti con file `app_`, `cfg_`/`config_`,
 `patch_`, `user_` `.bin`. Questo braccialetto non espone nessuno dei due servizi.
 
-**Prossimo passo possibile (non fatto).** Nel Secure DFU la `select` (`06 01`, `06 02`) è in sola
-lettura: risponde dimensione massima, offset e CRC dell'oggetto corrente senza cambiare stato. Dice
-quanto è grande un oggetto e se c'è un trasferimento interrotto. Richiede di scrivere sulla control
-point, quindi va deciso prima.
+### Select in sola lettura (2026-12-22)
+
+`./dfu-select` attiva le notifiche sulla control point e manda solo `06 01` e `06 02` (nel Secure
+DFU la select non cambia stato); non può mandare altro. Risposta, identica per i due oggetti:
+
+```
+60 06 01  00 00 00 10  00 00 00 00  00 00 00 00
+```
+
+- esito `01` = success: il DFU nell'app risponde come un target Secure DFU;
+- dimensione massima `00 00 00 10`: letta little-endian, come fa la libreria Nordic, sono
+  268.435.456 byte. Molto probabilmente è **4096 scritto big-endian** (il valore tipico degli
+  oggetti dati Nordic). Con la lettura della libreria l'app manderebbe tutta l'immagine in un solo
+  oggetto;
+- offset 0 e CRC 0: nessun trasferimento interrotto;
+- stesso massimo per init packet e firmware, mentre il bootloader Nordic li distingue (di solito
+  256–512 e 4096): l'implementazione di OnMicro è semplificata.
+
+Dopo le due select il braccialetto risponde normalmente ai comandi Lefun e l'ora è rimasta
+quella impostata.

@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Ask the band's Secure DFU control point (8ec90001, service FE59) about its objects, read only.
+
+Sends only SELECT: 06 01 (command object, the init packet) and 06 02 (data object, the
+firmware). In the Nordic Secure DFU a select changes nothing: the answer is
+60 06 <result> <max size u32 LE> <offset u32 LE> <crc32 u32 LE> of the current object.
+No other opcode can be sent from here.
+
+Uso: ./dfu-select            (MAC, HCI dalle variabili d'ambiente)
+"""
+import os
+import sys
+
+import dbus
+import dbus.mainloop.glib
+from gi.repository import GLib
+
+MAC = os.environ.get("MAC", "EC:79:A5:31:53:0D")
+HCI = os.environ.get("HCI", "hci0")
+CP_UUID = "8ec90001-f315-4f60-9fb8-838830daea50"
+SELECTS = {"command (init packet)": [0x06, 0x01], "data (firmware)": [0x06, 0x02]}
+RESULTS = {1: "success", 2: "opcode not supported", 3: "invalid parameter",
+           4: "insufficient resources", 5: "invalid object", 7: "unsupported type",
+           8: "operation not permitted", 10: "operation failed", 11: "extended error"}
+
+dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+bus = dbus.SystemBus()
+dev_path = f"/org/bluez/{HCI}/dev_" + MAC.replace(":", "_")
+om = dbus.Interface(bus.get_object("org.bluez", "/"), "org.freedesktop.DBus.ObjectManager")
+dev = bus.get_object("org.bluez", dev_path)
+dev_props = dbus.Interface(dev, "org.freedesktop.DBus.Properties")
+if not dev_props.Get("org.bluez.Device1", "Connected"):
+    dbus.Interface(dev, "org.bluez.Device1").Connect(timeout=30)
+loop = GLib.MainLoop()
+for _ in range(40):
+    if dev_props.Get("org.bluez.Device1", "ServicesResolved"):
+        break
+    GLib.timeout_add(250, loop.quit)
+    loop.run()
+
+cp_path = next((p for p, i in om.GetManagedObjects().items() if p.startswith(dev_path + "/")
+                and str(i.get("org.bluez.GattCharacteristic1", {}).get("UUID", "")) == CP_UUID), None)
+if not cp_path:
+    sys.exit("control point 8ec90001 non trovata")
+cp = dbus.Interface(bus.get_object("org.bluez", cp_path), "org.bluez.GattCharacteristic1")
+
+answers = []
+
+
+def on_change(iface, changed, invalidated):
+    if "Value" in changed:
+        answers.append(bytes(changed["Value"]))
+        loop.quit()
+
+
+bus.add_signal_receiver(on_change, "PropertiesChanged", "org.freedesktop.DBus.Properties",
+                        "org.bluez", cp_path)
+cp.StartNotify()
+
+
+def u32(b):
+    return int.from_bytes(b, "little")
+
+
+for name, op in SELECTS.items():
+    answers.clear()
+    cp.WriteValue(dbus.Array(op, signature="y"), dbus.Dictionary({"type": "request"}, signature="sv"))
+    timer = GLib.timeout_add(5000, loop.quit)
+    loop.run()
+    GLib.source_remove(timer) if answers else None
+    if not answers:
+        print(f"select {name}: nessuna risposta in 5 s")
+        continue
+    r = answers[0]
+    print(f"select {name}: {r.hex(' ')}")
+    if len(r) >= 3 and r[0] == 0x60 and r[1] == 0x06:
+        print(f"   esito      {r[2]} {RESULTS.get(r[2], '?')}")
+        if r[2] == 1 and len(r) >= 15:
+            print(f"   max size   {u32(r[3:7])} byte")
+            print(f"   offset     {u32(r[7:11])}")
+            print(f"   crc32      {u32(r[11:15]):08x}")
+cp.StopNotify()
