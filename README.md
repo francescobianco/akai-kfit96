@@ -185,8 +185,8 @@ Con un account Lefun (login con codice email: `verification/code/get` con
 `devId 16000`, qualunque `softwareVersion` (assente, vuota, `0.0`, `1.0`, `8.0`–`8.2`): per
 questo modello il server non pubblica firmware, almeno finché il braccialetto non è associato
 all'account. Il server cinese (`app.ss-tjd.com`) non accetta il token overseas (`401`).
-L'OTA dei chip Nordic passa da `com/tjd/lefun/sdk/device/work/nordicsemi/DfuOTAImpl.java`,
-con lo stesso `getOtaInfo`.
+L'OTA passa da `com/tjd/lefun/sdk/device/work/nordicsemi/DfuOTAImpl.java`, con lo stesso
+`getOtaInfo` (vedi "Protocollo OTA" più sotto).
 
 Il 2026-12-10 il braccialetto è stato associato all'account con
 `POST api/app/device/manage/bindingDevice`:
@@ -205,3 +205,52 @@ Risposta `绑定设备成功` con la scheda del modello: `companyId 105`, `devIc
 **TJD non pubblica firmware per il K-FIT96** (devId 16000) sul server overseas. Per avere il
 firmware originale resta il dump dal chip (SWD sull'OM6621) o la cattura di un'OTA, se mai
 comparirà.
+
+## Protocollo OTA (studiato il 2026-12-22, solo lettura del codice)
+
+Fonte: Lefun Health 2.9.7 decompilato di nuovo con jadx 1.5.7 in `tmp/jadx/` (APK riscaricato
+dal CDN, stesso sha256). Confronto con l'"OM Toolbox" di OnMicro incluso in FitPro 2.10.10
+(`../lt716/files/apk/fitpro-2.10.10.apk.jadx/sources/com/onmicro/omtoolbox/`).
+
+**Scelta della piattaforma.** `OTAHelper.start` (non decompilato da jadx normale: serve
+`--show-bad-code`) guarda `devIcPlatform`: per `ONM` scrive nel log "昂瑞威 戒指项目 OTA" (OnMicro,
+progetto anello) e chiama `otaJz` → `DfuOTAImpl.start`. Prima non manda nessun comando Lefun:
+il DFU parte subito sul servizio `FE59`.
+
+**È il Nordic Secure DFU standard.** `DfuOTAImpl` usa la libreria ufficiale
+`no.nordicsemi.android.dfu` 2.7.0, senza modifiche, con:
+`setZip(file)`, `setKeepBond(true)`, `setForceDfu(false)`, notifiche di ricezione ogni 12 pacchetti,
+`setPrepareDataObjectDelay(400)`, `setCurrentMtu(512)`,
+`setUnsafeExperimentalButtonlessServiceInSecureDfuEnabled(true)`.
+Il pacchetto è quindi uno `.zip` nel formato `nrfutil` (`manifest.json`, init packet `.dat`,
+immagine `.bin`). La sequenza sulla control point `8ec90001` (risposte `60 <op> <esito>` in notifica),
+dati su `8ec90002`:
+
+| Passo | Control point | Note |
+|---|---|---|
+| attiva notifiche ricezione | `02 0c 00` | ogni 12 pacchetti |
+| init packet | `06 01` select, `01 01 <size u32>` create, `.dat` sul packet, `03` CRC, `04` execute | |
+| firmware, per oggetto | `06 02` select, `01 02 <size u32>` create, dati, `03` CRC, `04` execute | oggetti grandi quanto il max della select |
+
+Il braccialetto espone **già nell'app** control point e packet (`8ec90001`/`8ec90002`), non la
+caratteristica buttonless `8ec90003`: la libreria vede un target DFU pronto e non chiede un riavvio
+in bootloader. Ne segue (dedotto, non verificato) che il DFU è gestito dal firmware applicativo
+stesso, oppure che l'app lo inoltra a un bootloader residente: **non sappiamo se un'immagine che non
+si avvia lascia ancora un DFU funzionante**.
+
+**Cosa non si sa dal client.** La libreria inoltra `.dat` e `.bin` così come sono: se il
+braccialetto verifichi una firma nell'init packet (come il bootloader Nordic con chiave) o solo il
+CRC si vede soltanto dal firmware o da un pacchetto vero. Nessun pacchetto disponibile: TJD risponde
+vuoto per `devId 16000`, e il server di OnMicro (`www.onmicroapp.com.cn`, `get_firmware_infos?chipModel=6621D`)
+non esiste più (il nome non si risolve). La terza caratteristica di `FE59`, `0003` (`Version1.0`),
+non è usata né da Lefun né dall'OM Toolbox.
+
+**L'altro protocollo OnMicro.** L'OM Toolbox ha anche un DFU proprietario per l'OM6620
+(`dfu6620/Dfu6620Manager.java`): servizio `1234` con `ff01`–`ff04`, più un servizio ISP
+`6e40ff01-b5a3-f393-e0a9-e50e24dcca9e`, e pacchetti con file `app_`, `cfg_`/`config_`,
+`patch_`, `user_` `.bin`. Questo braccialetto non espone nessuno dei due servizi.
+
+**Prossimo passo possibile (non fatto).** Nel Secure DFU la `select` (`06 01`, `06 02`) è in sola
+lettura: risponde dimensione massima, offset e CRC dell'oggetto corrente senza cambiare stato. Dice
+quanto è grande un oggetto e se c'è un trasferimento interrotto. Richiede di scrivere sulla control
+point, quindi va deciso prima.
