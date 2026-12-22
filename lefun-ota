@@ -6,6 +6,10 @@ Uso:
   ./lefun-ota --code          login con codice di verifica inviato per email
   ./lefun-ota --version 0.0   chiede l'OTA fingendo una versione più vecchia
 
+Senza terminale interattivo, in due passi:
+  LEFUN_EMAIL=... ./lefun-ota --send-code          manda il codice e termina
+  LEFUN_EMAIL=... LEFUN_CODE=123456 ./lefun-ota    login con il codice ricevuto
+
 Variabili: DEVID (default 16000), VERSION (default 8.2), SERVER (overseas|cn).
 Il token resta in tmp/lefun-token (non versionato) e viene riusato finché vale.
 """
@@ -48,12 +52,19 @@ def check(res, what):
     return res.get("data")
 
 
+def send_code(email):
+    check(post("api/app/cuser/authcenter/verification/code/get",
+               {"appType": "Android", "phoneNumber": None, "email": email,
+                "verificationType": "2"}), "invio codice")
+
+
 def login(use_code):
-    email = input("email account Lefun: ").strip()
-    if use_code:
-        check(post("api/app/cuser/authcenter/verification/code/get",
-                   {"appType": "Android", "email": email, "verificationType": "2"}), "invio codice")
-        code = input("codice ricevuto per email: ").strip()
+    email = os.environ.get("LEFUN_EMAIL") or input("email account Lefun: ").strip()
+    code = os.environ.get("LEFUN_CODE")
+    if code or use_code:
+        if not code:
+            send_code(email)
+            code = input("codice ricevuto per email: ").strip()
         data = check(post("api/app/cuser/authcenter/user/login/verification",
                           {"loginTripartiteType": "02", "loginType": "2",
                            "userAccount": email, "verificationCode": code}), "login")
@@ -85,6 +96,10 @@ def main():
     if "--version" in args:
         version = args[args.index("--version") + 1]
     devid = int(os.environ.get("DEVID", "16000"))
+    if "--send-code" in args:
+        send_code(os.environ["LEFUN_EMAIL"])
+        print("codice inviato: rilanciare con LEFUN_CODE=<codice>")
+        return
 
     token = open(TOKEN_FILE).read().strip() if os.path.exists(TOKEN_FILE) else None
     body = {"devId": devid, "softwareVersion": version}

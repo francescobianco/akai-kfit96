@@ -508,7 +508,7 @@ Finché mancano 1 e 2, la via sicura resta aprirlo per l'ISP via UART (`om6621-i
 | Web (`"OM6621D" firmware`) | pagine prodotto, forum OnMicro, blog CSDN sul bootloader | no |
 | Manridy, `open.manridy.top/index.php/api//Goods/firmwareQuery` (senza login; `fw_id` `"0"` restituisce un elenco di ~200 modelli) | 84 pacchetti scaricati: 15 OnMicro, tutti **OM6626A** (`0x6626A100`, app a `0x404000`); gli altri Nordic, SYD8811/8821, JieLi, HB220/HB260 | no |
 | FitPro, `tomato.gulaike.com/api/v1/config/app/upgrade?name=` (token fisso dell'APK) | si interroga solo per nome: su 33 nomi provati rispondono `T500` (non OnMicro), `716`, `LT716` (Telink), `LH716` e `LH316` (**OM6626A**, `ver.json` `"platform": "OM3526"`) | no |
-| TJD/Lefun (`getOtaInfo`) | vuoto per il K-FIT96 (2026-12-10). Altri modelli TJD con `devIcMseries ONM` potrebbero avere un firmware, ma serve di nuovo il login con codice email | da provare |
+| TJD/Lefun (`getOtaInfo`, login del 2026-12-22) | `getAll` restituisce solo 23 codici produttore (`544A4450` = `TJDP`…); `getDeviceConfiguration` non dice il chip. `getOtaInfo` con versione `0.0`: vuoto per tutti i `devId` da 15900 a 16099 e per uno ogni 100 da 0 a 39900 | no |
 
 I chip OnMicro nei prodotti con aggiornamenti pubblici sono ormai OM6626. Un firmware OM6621D
 dovrebbe venire da un prodotto più vecchio, 2020–2023.
