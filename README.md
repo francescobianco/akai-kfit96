@@ -9,7 +9,7 @@ Dentro è un braccialetto TJD (Shenzhen Teng Jin Da) col protocollo **Lefun**, l
 | Campo | Valore |
 |---|---|
 | Nome BLE | `K-FIT96` |
-| MAC | `EC:79:A5:31:53:0D` (public, già abbinato; sul pc è su `hci1`) |
+| MAC | `EC:79:A5:31:53:0D` (public; abbinato e fidato su `hci0` il 2026-12-22) |
 | Manufacturer data | chiave `0x79EC`, `a5 31 53 0d 54 4a 44 52` = resto del MAC + `TJDR` |
 | Firmware (cmd `0x00`) | tipo `O19 `, vendor `TJDP`, hardware 1.1, software 8.2, support code `27ff`, dev type `1bf0` |
 | Device Information | modello/seriale `000-100`, firmware `001.0A`, hardware `001.01`, software `001.0B`, produttore `TJD-Lab` |
@@ -21,6 +21,31 @@ Dentro è un braccialetto TJD (Shenzhen Teng Jin Da) col protocollo **Lefun**, l
 | devId (cmd `0x57`) | `3e 80` = **16000**: id del modello per il server OTA |
 | App ufficiale | **Lefun Health** 2.9.7 (`com.tjd.tjdmainS2`), APK in `files/apk/` (non versionato, 173 MB) |
 | QR sul display | `http://dw.ss-tjd.com/download/en4.html` (foto in `files/original-qr-code-app.jpeg`) |
+
+## Tabella GATT (letta il 2026-12-22)
+
+Con `HCI=hci0 ../phyplus/tools/gattdump.py EC:79:A5:31:53:0D`, da abbinato. BlueZ non mostra
+`1812` (HID, preso dal suo plugin input) né `E7FE`.
+
+| Servizio | Caratteristica | Proprietà | Valore / descrizione |
+|---|---|---|---|
+| `180A` | `2A24` `2A25` `2A26` `2A27` `2A28` `2A29` `2A50` | read | `000-100`, `000-100`, `001.0A`, `001.01`, `001.0B`, `TJD-Lab`, PnP `02 3a09 050a 0200` |
+| `180F` | `2A19` | read, notify | batteria (`5a` = 90 %) |
+| `18D0` | `2D01` | read, write-no-rsp | comandi Lefun; descrittore utente `V123` |
+| | `2D00` | read, notify | risposte Lefun; descrittore utente `Hello 124` |
+| `FE59` | `8ec90001-f315-4f60-9fb8-838830daea50` | write, notify | controllo DFU |
+| | `8ec90002-f315-4f60-9fb8-838830daea50` | write-no-rsp | dati DFU |
+| | `00000003-0000-1000-8000-00805f9b34fb` | read, write, notify | `Version1.0` |
+| `FEE7` | `FEA1` | read, notify, indicate | 10 byte a zero (WeChat, passi) |
+| | `FEA2` | read, write, indicate | 4 byte a zero |
+| | `FEC9` | read | MAC al contrario: `0d 53 31 a5 79 ec` |
+
+Nel servizio `FE59` c'è una terza caratteristica, non standard Nordic, con UUID a 16 bit
+`0003` che risponde `Version1.0`: probabilmente la versione del protocollo OTA di OnMicro.
+Nessuna scrittura è stata fatta su `FE59`.
+
+Il 2026-12-22 alle 21:17 l'ora del braccialetto era `2000-01-01 00:14`: si era riavviato da
+circa un quarto d'ora (batteria all'82 %), perdendo l'ora impostata il 2026-12-10.
 
 ## Uso rapido
 
