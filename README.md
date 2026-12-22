@@ -278,17 +278,37 @@ quella impostata.
 Nessun firmware open source per OM6621 e nessun SDK OM6621 completo è pubblico: l'SDK OnMicro
 è sotto NDA. Esistono però lavori su chip e prodotti simili, e una parte della documentazione.
 
-### Un caso uguale al nostro: l'anello R13 (OM6621P)
+### L'anello R13: stesso DFU, ma è un OM6626A
+
+> **Correzione del 2026-12-22.** Le note di ringularity dicono OM6621P, ma l'intestazione del
+> loro firmware 1.4.0 (scaricato dal server pubblico Manridy, `fw_id 9042`, zip sha256
+> `d8b18d175d7635d27beb926293b29654c680f093792d93ae868db2ab4deff9d2`) ha a `+0x34` l'id
+> **`0x6626A100`**: è un **OM6626A**, la generazione nuova, con l'app a `0x404000` come l'OM6626.
+> Il caricatore Cuktech (OM6621P) ha invece `0x6621F100`. Il DFU su `FE59` è lo stesso, il chip no.
 
 [kerv/ringularity](https://github.com/kerv/ringularity), solo nella storia git (file
 `docs/R13_RING.md`, `docs/vendor/OM6621E_SDK_User_Guide.txt`, `lib/r13/r13_firmware.dart`,
-rimossi nel commit `0f56553`). L'anello R13 (Manridy/ECTRI) ha un OnMicro OM6621P con lo
+rimossi nel commit `0f56553`). L'anello R13 (Manridy/ECTRI), descritto lì come OM6621P (vedi la correzione sopra), ha lo
 **stesso DFU Nordic clonato su `FE59`/`8ec90001`**, e lo aggiornano con la libreria Nordic
 come fa Lefun. Cosa riportano, verificato su un R13:
 
-- immagini **non firmate e non cifrate**: l'init packet `.dat` è di 24 byte, cioè
-  `55 DF BF 01`, versione DFU, campo di controllo, CRC32 e dimensione. Si può ricreare per un
-  `.bin` nostro;
+- immagini **non firmate e non cifrate**. L'init packet `.dat` è di 24 byte; decodificato
+  sull'esempio della guida (`55 DF BF 01 03 00 00 00 00 00 01 00 00 00 F9 A7 00 E1 21 66 A0 5B 00 00`):
+
+  | Byte | R13 | Significato |
+  |---|---|---|
+  | 0–3 | `55 DF BF 01` | magic |
+  | 4–7 | `05 00 00 00` | versione DFU |
+  | 8–9 | `00 00` | campo di controllo |
+  | 10–11 | `01 00` | numero di immagini |
+  | 12–13 | `00 00` | tipo: APP |
+  | 14–15 | `4D 54` | CRC16 dell'immagine (probabilmente) |
+  | 16–19 | `00 A1 26 66` | "versione" = id del chip `0x6626A100` |
+  | 20–23 | `EC C1 03 00` | dimensione, `0x3C1EC` = 246.252 byte del `.bin` |
+
+  Il DFU confronta la "versione" con la parola `+0x34` dell'app installata (vibe-pencil,
+  `app_onmicro_dfu_user_check_handler`, `DFU_VERSION_NOT_MATCH`): per il K-FIT96 serve il suo id,
+  forse `0x6621D?00`, da scoprire. Il CRC16 è da verificare (forse CRC16-XMODEM come l'MBR);
 - il pacchetto è uno `.zip` con `manifest.json`, `firmware.dat` e `firmware.bin`, prodotto da
   `CreateFwTool.exe pack firmware.bin APP <versione> -o OmFw.zip` (strumento OnMicro);
 - app collegata a `0x404000`, eseguita direttamente dalla flash: la parola 10 del vettore
@@ -451,12 +471,36 @@ I pad di questi pin sul circuito del K-FIT96 sono ancora da trovare.
 - DTR e RTS restano bassi all'apertura della porta: su alcuni adattatori sono collegati a reset
   o BOOT.
 
+## Dump senza aprire il braccialetto: le strategie del Fit-Here e dell'LT716 sull'OM6621
+
+Sul Fit-Here (`../phyplus`) e sull'LT716 (`../lt716`) il dump è stato fatto tutto via OTA, con
+tre ingredienti. Ecco come stanno sull'OM6621D (2026-12-22, da documenti, non provato):
+
+| Ingrediente | Fit-Here / LT716 | OM6621D |
+|---|---|---|
+| **Aggiornatore che sopravvive** | `PPlusOTA` / aggiornatore a `0x20000`, separati dall'app | Il DFU è **nell'app** (profilo `onmicro_dfu`): un'app nostra deve riesporlo, o non si torna indietro. C'è però la **ROM**: la guida dice che il bootloader in ROM riceve applicazioni "via UART/BLE" ed entra in modalità di scrittura quando non trova un'app valida. Se l'ISP via BLE esiste davvero sull'OM6621D, è un aggiornatore non cancellabile; non è documentato come raggiungerlo senza il pin BOOT |
+| **Dumper che non sovrascrive lo stock** | dumper in SRAM a `0x1c000`, lontano dal codice XIP dello stock | L'OTA scrive nell'area di backup, poi la ROM copia l'immagine all'**indirizzo di caricamento della sua intestazione** (`+0x24`, `0x404000` nell'R13, `0x403000` nel Cuktech). Un dumper con indirizzo di caricamento in una zona libera, sopra l'app stock, lascerebbe lo stock intatto, come sul Fit-Here. Da verificare che la ROM accetti un indirizzo diverso |
+| **Trasporto dei dati** | beacon col link layer della ROM, senza host BLE | Sull'OM6621D **lo stack BLE è quasi tutto in flash**, non in ROM: un beacon richiede il codice del link layer, che senza l'SDK non abbiamo. Alternative: lo schermo (servono i pin), oppure l'ISP della ROM via BLE se c'è |
+
+Cosa manca, in ordine:
+
+1. **L'id del chip** da mettere nel `.dat`, se il DFU lo confronta come in vibe-pencil: il K-FIT96
+   rifiuterebbe un'immagine con l'id sbagliato (`DFU_VERSION_NOT_MATCH`), senza danni.
+2. **Il codice BLE per l'OM6621D**: l'SDK, oppure un firmware OM6621D pubblico da cui capire lo
+   stack. Senza, un dumper non può trasmettere.
+3. **L'indirizzo dell'app stock e le zone libere**, per scegliere l'indirizzo del dumper.
+4. Come **tornare allo stock** dopo il dump: il dumper dovrebbe ripristinare la voce dell'MBR
+   dell'app originale (una scrittura in flash), o riesporre il DFU per un'altra OTA.
+
+Finché mancano 1 e 2, la via sicura resta aprirlo per l'ISP via UART (`om6621-isp`).
+
 L'SDK OM6621 resta da chiedere a OnMicro o a un distributore (forum `bbs.onmicro.com.cn`, area
 OM6621D, con registrazione).
 
 ### Cosa cambia per noi
 
-- L'OTA con un'immagine nostra è **plausibile senza firma** (come sull'R13), ma va provato.
+- L'OTA con un'immagine nostra è **plausibile senza firma** (come sull'R13, che però è un
+  OM6626A), ma va provato.
 - Il rischio è lo stesso dell'LT716: **il firmware originale si perde** alla prima OTA nostra
   (nessun dump, TJD non lo pubblica). Una volta installata, se la nostra immagine non si avvia
   o non riespone il DFU su `FE59`, si recupera solo aprendo il braccialetto (ISP con GPIO4 o SWD).
