@@ -500,16 +500,31 @@ Cosa manca, in ordine:
 
 Finché mancano 1 e 2, la via sicura resta aprirlo per l'ISP via UART (`om6621-isp`).
 
-### Dump senza radio: idee valutate (2026-12-22, non provate)
+### Dump senza radio: idee scartate (2026-12-22)
 
 - **Nome o advertising che cambia con i byte della flash**: serve lo stack BLE, che
   sull'OM6621D sta nella flash dello stock. Stesso blocco di qualsiasi canale radio.
-- **Schermo filmato dal telefono**: il dumper disegna una griglia di blocchi 4×4 sull'80×160
-  (circa 800 bit per immagine, con numero di blocco e controllo), un programma ricostruisce i
-  byte dal video: 512 KB in circa 15–30 minuti. Servono i pin e il controller del display.
-- **Retroilluminazione o vibro**: un solo pin, ma decine di bit al secondo: solo per pochi KB.
-- **Ritorno allo stock**: il dumper scritto in una zona libera, che alla fine ripristina la voce
-  dell'MBR dello stock. Se si blocca prima, resta solo la UART: è un colpo solo.
+- **Schermo filmato dal telefono**: scartato. Servono i pin e il controller del display, che
+  non conosciamo, e un tentativo sbagliato lascia il braccialetto senza Bluetooth.
+- **Retroilluminazione o vibro**: decine di bit al secondo, troppo lento per 512 KB.
+
+### Prossimo passo: un secondo K-FIT96 da aprire
+
+Questo braccialetto resta chiuso. Se ne compra un secondo, si apre e si legge via UART con
+`om6621-isp` (solo lettura). Il firmware è lo stesso, quindi dal dump si ricavano:
+
+- lo stack BLE e i suoi indirizzi, per un firmware nostro che mantenga Bluetooth e DFU;
+- il DFU dello stock: identificativo del chip nel `.dat`, formato accettato, area di backup;
+- l'MBR e le zone libere della flash;
+- i pin di display, touch, vibro, batteria e sensore di battito (dal codice dello stock e
+  guardando la scheda aperta).
+
+Con queste informazioni l'immagine per il braccialetto chiuso si carica via OTA. Il dump dello
+stock serve anche a ripristinarlo, se qualcosa va storto. Prima di comprarlo, controllare che
+sia proprio un K-FIT96 con OM6621DQ (nome BLE, `devIcMcode 6621DQ`, firmware `8.2`).
+
+Alternative: l'SDK OM6621D da chiedere a OnMicro, oppure un firmware TJD che compaia sul server
+(`./lefun-ota`).
 
 ### Ricerca di un firmware OM6621D pubblico (2026-12-22): nessuno trovato
 
