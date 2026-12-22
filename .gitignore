@@ -34,3 +34,4 @@ auth.json
 tmp/
 __pycache__/
 files/apk/*.apk
+files/vendor/*.pdf

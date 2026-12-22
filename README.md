@@ -271,3 +271,89 @@ DFU la select non cambia stato); non può mandare altro. Risposta, identica per 
 
 Dopo le due select il braccialetto risponde normalmente ai comandi Lefun e l'ora è rimasta
 quella impostata.
+
+## Firmware e documenti OM6621 pubblici (ricerca del 2026-12-22)
+
+Nessun firmware open source per OM6621 e nessun SDK OM6621 completo è pubblico: l'SDK OnMicro
+è sotto NDA. Esistono però lavori su chip e prodotti simili, e una parte della documentazione.
+
+### Un caso uguale al nostro: l'anello R13 (OM6621P)
+
+[kerv/ringularity](https://github.com/kerv/ringularity), solo nella storia git (file
+`docs/R13_RING.md`, `docs/vendor/OM6621E_SDK_User_Guide.txt`, `lib/r13/r13_firmware.dart`,
+rimossi nel commit `0f56553`). L'anello R13 (Manridy/ECTRI) ha un OnMicro OM6621P con lo
+**stesso DFU Nordic clonato su `FE59`/`8ec90001`**, e lo aggiornano con la libreria Nordic
+come fa Lefun. Cosa riportano, verificato su un R13:
+
+- immagini **non firmate e non cifrate**: l'init packet `.dat` è di 24 byte, cioè
+  `55 DF BF 01`, versione DFU, campo di controllo, CRC32 e dimensione. Si può ricreare per un
+  `.bin` nostro;
+- il pacchetto è uno `.zip` con `manifest.json`, `firmware.dat` e `firmware.bin`, prodotto da
+  `CreateFwTool.exe pack firmware.bin APP <versione> -o OmFw.zip` (strumento OnMicro);
+- app collegata a `0x404000`, eseguita direttamente dalla flash: la parola 10 del vettore
+  degli interrupt vale `0x46533252` (`R2SF`);
+- un'OTA completa della 1.4.0 originale è andata a buon fine e l'anello si è riavviato.
+
+Non hanno mai installato un firmware modificato: firma assente e recupero dopo un'OTA interrotta
+sono dichiarati, non provati con un'immagine nostra.
+
+### La guida SDK OM6621E V1.2
+
+Copia pubblica del manuale ufficiale, in `files/vendor/OM6621E_SDK_User_Guide_V1.2.pdf`
+(fuori da git; sha256 `eff56bd8656a7b9f3009dbf23079f77adc6a64b527e0ed08abb3e204e374b901`, da
+`docs.gtai-tech.com`, citata da [stecik/senso-grid](https://github.com/stecik/senso-grid)).
+Cosa dice:
+
+- **ROM** a `0x00100000`–`0x00114000`: bootloader, stack BLE e driver della flash, non
+  cancellabili;
+- **flash interna** a `0x00400000` (non cachata a `0x50000000`): MBR nei primi 12 KB, poi
+  l'app, l'area di configurazione (indirizzo BT, nome) e 4 KB di informazioni di sistema;
+- **OTA**: il firmware nuovo va in un'**area di backup**, viene verificato, e solo al riavvio
+  il bootloader in ROM lo copia nell'area dell'app. Finché il trasferimento non è completo e
+  verificato l'app vecchia resta intatta. Una volta copiata, però, l'app vecchia non c'è più, e
+  il DFU è nell'app (profilo `onmicro_dfu`): **se la nuova non si avvia, l'OTA non c'è più**;
+- `CreateFwTool` firma solo con `-s <chiave privata>`; se il firmware originale abbia una
+  chiave pubblica e la pretenda non si vede dall'esterno;
+- **modalità ISP** nel bootloader in ROM: con il pin BOOT (GPIO4) basso al reset il chip
+  accetta un'immagine via UART (o BLE) e la scrive in flash o in SRAM. È il recupero che non
+  si può cancellare, ma richiede di aprire il braccialetto;
+- **SWD**: si può bloccare via ISP; se non è stata protetta anche la flash in scrittura, si
+  sblocca cancellando tutta la flash tranne la calibrazione;
+- pagina 50, **D contro E**: l'OM6621D ha 24 KB di SRAM (contro 40), OTP al posto dell'EFUSE,
+  una ROM più piccola e **la maggior parte dello stack BLE in flash**. Un firmware nostro per
+  il D dovrebbe quindi includere lo stack dall'SDK.
+
+Il datasheet OM6621Dx V1.3 (registri e GPIO della famiglia D) citato da senso-grid non si
+scarica più dal mirror `rafavi.com` (risponde "Origin unavailable").
+
+### Altri lavori sulla famiglia
+
+- [akhilnarang/cuktech-app](https://github.com/akhilnarang/cuktech-app),
+  `docs/firmware/findings-ota.md` e `findings-hw.md`: caricatore Xiaomi/Cuktech con
+  **OM6621P**, analisi statica. Intestazione dell'immagine a `0x403000` con magic `R2SF` e chip
+  id `0x6621F100`. Lì la firma ECDSA è nel codice DFU dell'app (Xiaomi), non nel boot, e il
+  bootloader controlla probabilmente solo un CRC16. Lo SWD funziona con J-Link (SEGGER supporta
+  OM662x da aprile 2026) e non si conosce un blocco della lettura per l'OM6621.
+- [zxcirr/freeink](https://github.com/zxcirr/freeink) e altri, firmware custom per cartellini
+  elettronici con **OM6626** (chip più recente): contengono un estratto dell'SDK OM6626 con
+  GCC. È un'altra famiglia e i registri non sono garantiti uguali; utile come esempio di
+  struttura SDK, linker script e flash a `0x400000`.
+- [zhihong1469/vibe-pencil](https://github.com/zhihong1469/vibe-pencil): esempi per
+  **HS6621** (vecchio nome) con Makefile GCC e il profilo DFU proprietario `onmicro_dfu`; l'SDK
+  vero (`lib/`, `stack/`) non è incluso.
+- [kagaimiq/huntersun](https://github.com/kagaimiq/huntersun): HS6620D, chip precedente
+  (Cortex-M3), con un clone di Mi Band 80×160 di cui ha mappato i pin, e la modalità download
+  della ROM via UART (`dlmode`).
+- [SoCXin/OM6621](https://github.com/SoCXin/OM6621): solo una scheda con le caratteristiche.
+- Il fork `onmicro/zephyr` dell'organizzazione OnMicro su GitHub è una copia normale di Zephyr;
+  `OnMicro/OM6626_SDK`, citato da freeink, non esiste più.
+
+### Cosa cambia per noi
+
+- L'OTA con un'immagine nostra è **plausibile senza firma** (come sull'R13), ma va provato.
+- Il rischio è lo stesso dell'LT716: **il firmware originale si perde** alla prima OTA nostra
+  (nessun dump, TJD non lo pubblica). Una volta installata, se la nostra immagine non si avvia
+  o non riespone il DFU su `FE59`, si recupera solo aprendo il braccialetto (ISP con GPIO4 o SWD).
+- Per un firmware MorseOS servono l'SDK OM6621D (sotto NDA) o un firmware scritto da zero sui
+  registri, senza stack BLE: un "microfirmware" senza Bluetooth che mostri e riporti all'OTA non
+  è possibile, perché sul D l'OTA è nell'app.
