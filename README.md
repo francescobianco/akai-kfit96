@@ -306,6 +306,12 @@ come fa Lefun. Cosa riportano, verificato su un R13:
   | 16–19 | `00 A1 26 66` | "versione" = id del chip `0x6626A100` |
   | 20–23 | `EC C1 03 00` | dimensione, `0x3C1EC` = 246.252 byte del `.bin` |
 
+  Un secondo formato si vede nel pacchetto LH316 di FitPro (OM6626A, vedi sotto):
+  `55 DF BF 01 05 00 00 00 00 00 01 00 5F 01 00 00 00 40 00 00 A4 3D 04 00`. Qui i byte 12–13
+  valgono `5F 01` e i byte 16–19 sono l'**indirizzo di destinazione in flash** (`0x4000`, che
+  corrisponde all'app a `0x404000`; una seconda immagine "BRIDGE" ha `0x4C000`). Il `.dat`
+  può quindi dire dove scrivere, il che conta per un dumper che non deve toccare lo stock.
+
   Il DFU confronta la "versione" con la parola `+0x34` dell'app installata (vibe-pencil,
   `app_onmicro_dfu_user_check_handler`, `DFU_VERSION_NOT_MATCH`): per il K-FIT96 serve il suo id,
   forse `0x6621D?00`, da scoprire. Il CRC16 è da verificare (forse CRC16-XMODEM come l'MBR);
@@ -493,6 +499,19 @@ Cosa manca, in ordine:
    dell'app originale (una scrittura in flash), o riesporre il DFU per un'altra OTA.
 
 Finché mancano 1 e 2, la via sicura resta aprirlo per l'ISP via UART (`om6621-isp`).
+
+### Ricerca di un firmware OM6621D pubblico (2026-12-22): nessuno trovato
+
+| Fonte | Cosa c'è | OM6621? |
+|---|---|---|
+| GitHub (`OmFw`, `0x6621D`, `6621E100`, `55DFBF01`) | solo rumore e l'SDK OM6627 | no |
+| Web (`"OM6621D" firmware`) | pagine prodotto, forum OnMicro, blog CSDN sul bootloader | no |
+| Manridy, `open.manridy.top/index.php/api//Goods/firmwareQuery` (senza login; `fw_id` `"0"` restituisce un elenco di ~200 modelli) | 84 pacchetti scaricati: 15 OnMicro, tutti **OM6626A** (`0x6626A100`, app a `0x404000`); gli altri Nordic, SYD8811/8821, JieLi, HB220/HB260 | no |
+| FitPro, `tomato.gulaike.com/api/v1/config/app/upgrade?name=` (token fisso dell'APK) | si interroga solo per nome: su 33 nomi provati rispondono `T500` (non OnMicro), `716`, `LT716` (Telink), `LH716` e `LH316` (**OM6626A**, `ver.json` `"platform": "OM3526"`) | no |
+| TJD/Lefun (`getOtaInfo`) | vuoto per il K-FIT96 (2026-12-10). Altri modelli TJD con `devIcMseries ONM` potrebbero avere un firmware, ma serve di nuovo il login con codice email | da provare |
+
+I chip OnMicro nei prodotti con aggiornamenti pubblici sono ormai OM6626. Un firmware OM6621D
+dovrebbe venire da un prodotto più vecchio, 2020–2023.
 
 L'SDK OM6621 resta da chiedere a OnMicro o a un distributore (forum `bbs.onmicro.com.cn`, area
 OM6621D, con registrazione).
